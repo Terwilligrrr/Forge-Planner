@@ -551,6 +551,13 @@ function gelLoadout(rows,vespBudgetHr){
 }
 // Vespium/hr income from the user's vespium/minute figure (0 if unset → Gel off).
 function gelVespBudgetHr(){return Math.max(0,num(S.gelVesp)||0)*60;}
+// Bits that Frames/Wire crafts burn OUTSIDE the recipe graph (PREPROD_BITS): they never appear as a
+// recipe input and never earn a crafting line, so every place that reasons about Bits demand has to
+// fold them back in by hand. `vec` is always a NET (post-inventory) vector — the units actually being
+// crafted — which is the basis projNetVec/projAvailVec/consumeInv all share. Centralised because the
+// formula was copy-pasted in four places and consumeInv had quietly been missed (a sequenced plan
+// then re-netted later phases against Bits stock an earlier phase had already spent).
+function preprodBitsOf(vec){return PREPROD_BITS.Frames*((vec&&vec.Frames)||0)+PREPROD_BITS.Wire*((vec&&vec.Wire)||0);}
 function projectDemand(){
   const gross={};ALLITEMS.forEach(it=>gross[it]=0);
   const perProject=[];
@@ -573,7 +580,7 @@ function projectDemand(){
   const inv=it=>num(S.inventory&&S.inventory[it])||0;
   const net={};ALLITEMS.forEach(it=>{net[it]=Math.max(0,gross[it]-inv(it));});
   // Frames & Wire each consume Bits that aren't in the recipe graph — fold them into Bits demand
-  const ppBits=PREPROD_BITS.Frames*(net.Frames||0)+PREPROD_BITS.Wire*(net.Wire||0);
+  const ppBits=preprodBitsOf(net);
   if(ppBits>0)net.Bits=Math.max(0,(gross.Bits||0)+ppBits-inv("Bits"));
   return {gross,net,perProject};
 }
@@ -739,6 +746,7 @@ function projectSchedule(net,targets,avail,opts){
 // improving up to ~2s on a hard 3-target phase; 0 = unset, meaning a single solve gets the full budget.
 let _staticPhaseBudget=0;
 function setStaticPhaseBudget(ms){_staticPhaseBudget=(ms>0)?ms:0;}
+function getStaticPhaseBudget(){return _staticPhaseBudget;}   // readable for tests / diagnostics
 const STATIC_PHASE_MIN_MS=400;
 function staticSchedule(net,targets){
   // relevantChain handles raw targets itself (they go straight into relR), so this covers the
@@ -790,24 +798,36 @@ function solvePhaseFor(net,name,avail,stabilize,phaseKey){
   const gelAvail=gelVespBudgetHr()>0||forgieHr(GEL)>1e-9;
   const unsat=gelAvail?[]:demandItems.filter(it=>chainNeedsGel(it));
   const targets=demandItems.filter(it=>unsat.indexOf(it)<0);
+  // Nothing to craft is SUCCESS, not failure (issue: a project fully covered by inventory — or whose
+  // selected levels are all free — used to render red "(blocked — see notes)" with nothing in the
+  // notes, drag the whole plan's feasible flag down, and score cost=Infinity so the FREE project
+  // sorted LAST). demandItems empty is the only "nothing to do" case; targets empty with demand still
+  // present means everything left is Gel-blocked, which stays infeasible so the "Needs Gel" notice
+  // and the phase card's blocked badge tell the truth.
   if(targets.length===0)
-    return {name,plan:[],balance:[],demandItems,net,rate:{},eta:0,bottleneck:null,infeasItems:[],unsat,atRisk:[],items:[],z:0,feasible:false};
+    return {name,plan:[],balance:[],demandItems,net,rate:{},eta:0,bottleneck:null,infeasItems:[],unsat,atRisk:[],items:[],z:0,feasible:demandItems.length===0};
   // "Set & forget" swaps the time-splitting makespan LP for a one-job-per-line assignment. Both
   // return the same shape, so nothing below this line cares which one ran. (The stability pass is a
   // projectSchedule concern only — a static plan can't churn its line assignment mid-phase.)
   //
   // `stabilize` doubles as "this is a real phase solve whose plan the user sees" (see the header
   // comment), which is exactly the line static mode wants to draw: the ordering/cost-estimation pass
-  // only needs to RANK projects by makespan, and the LP's makespan is both a faithful proxy for the
-  // static one (~10% under it, uniformly) and ~1000× cheaper. Spending a full solveCore per project
-  // just to sort them would double the wall-clock for no change in the plan.
+  // only needs to RANK projects by makespan, and the LP is ~1000× cheaper. It is NOT a uniform
+  // proxy — a time-splitting LP always finishes at or before a one-job-per-line assignment, and by
+  // how much depends on how well the chain's job count divides into the line count. It's used because
+  // relative order is usually preserved and a full solveCore per project would double the wall-clock;
+  // buildProjectPhases hands it a no-stock world in static mode so at least the two agree on that.
   const sch=(S.projLineMode==="static"&&stabilize)
     ? staticSchedule(net,targets)
     : projectSchedule(net,targets,avail,stabilize?{stabilize:true,phaseKey:(phaseKey!=null?phaseKey:name)}:null);
   const rate={};targets.forEach(it=>rate[it]=Math.max(0,sch.rate[it]||0));
   let eta=0,bottleneck=null;const infeasItems=[];
   targets.forEach(it=>{if(rate[it]<=1e-9)infeasItems.push(it);else{const t=net[it]/rate[it];if(t>eta){eta=t;bottleneck=it;}}});
-  const feasible=infeasItems.length===0&&sch.z>1e-15;
+  // A phase carrying `unsat` items delivers NOTHING for them — they were dropped from `targets`
+  // before the solve, so its eta only covers what's left. Reporting feasible:true made the phase card
+  // look fine, let the plan-wide feasible flag stay green, and (worse) let the ordering pass rank it
+  // by its cheap leftovers. Gel-blocked is blocked; the "Needs Gel" notice already explains why.
+  const feasible=infeasItems.length===0&&unsat.length===0&&sch.z>1e-15;
   const prodHr={},consHr={};sch.items.forEach(it=>{prodHr[it]=0;consHr[it]=0;});
   sch.plan.forEach(p=>p.entries.forEach(e=>{prodHr[e.item]=(prodHr[e.item]||0)+e.outHr;e.cons.forEach(c=>{consHr[c.item]=(consHr[c.item]||0)+c.hr;});}));
   // Vespium is the Gel budget, not a craftable material — keep it out of the balance table (the Gel note shows its burn).
@@ -831,7 +851,7 @@ function solvePhaseFor(net,name,avail,stabilize,phaseKey){
 // net demand for a project's level-sum `sub`, against an inventory map (folds in Frame bits).
 function projNetVec(sub,invMap){
   const net={};ALLITEMS.forEach(it=>net[it]=Math.max(0,(sub[it]||0)-(invMap[it]||0)));
-  const ppBits=PREPROD_BITS.Frames*(net.Frames||0)+PREPROD_BITS.Wire*(net.Wire||0);
+  const ppBits=preprodBitsOf(net);
   if(ppBits>0)net.Bits=Math.max(0,(sub.Bits||0)+ppBits-(invMap.Bits||0));
   return net;
 }
@@ -843,7 +863,7 @@ function projNetVec(sub,invMap){
 function projAvailVec(sub,invMap){
   const net=projNetVec(sub,invMap);
   const av={};ALLITEMS.forEach(it=>av[it]=Math.max(0,((invMap&&invMap[it])||0)-(sub[it]||0)));
-  const ppBits=PREPROD_BITS.Frames*(net.Frames||0)+PREPROD_BITS.Wire*(net.Wire||0);
+  const ppBits=preprodBitsOf(net);
   av.Bits=Math.max(0,((invMap&&invMap.Bits)||0)-((sub.Bits||0)+ppBits));
   return av;
 }
@@ -858,9 +878,19 @@ function unlockLayers(perProject){
   const unlockerOf={};   // material -> index of the in-list project that unlocks it
   const idxOfCat={};     // catId -> index
   perProject.forEach((p,i)=>{const m=UNLOCKS[p.catId];if(m)unlockerOf[m]=i;if(p.catId)idxOfCat[p.catId]=i;});
+  // A project's dependence on an unlock material is TRANSITIVE: Wire Tower costs no Gel directly, but
+  // Wire is crafted from Gel, so it still can't start before the Gel Refinery. Expand each project's
+  // direct costs through the recipe graph and test unlock materials against the whole chain, not just
+  // the cost list (which left such a project on layer 0, alongside its own prerequisite).
+  const chainOf=perProject.map(p=>{
+    const direct=ALLITEMS.filter(it=>(p.sub[it]||0)>0);
+    if(!direct.length)return new Set();
+    const rc=relevantChain(direct);
+    return new Set([...direct,...rc.prods,...rc.raws]);
+  });
   const preds=perProject.map((p,i)=>{
     const set={};
-    UNLOCK_MATERIALS.forEach(m=>{const u=unlockerOf[m];if(u!=null&&u!==i&&(p.sub[m]||0)>0)set[u]=1;});
+    UNLOCK_MATERIALS.forEach(m=>{const u=unlockerOf[m];if(u!=null&&u!==i&&chainOf[i].has(m))set[u]=1;});
     (PROJECT_PREREQS[p.catId]||[]).forEach(cat=>{const u=idxOfCat[cat];if(u!=null&&u!==i)set[u]=1;});
     return Object.keys(set).map(Number);
   });
@@ -880,7 +910,22 @@ function unlockLayers(perProject){
 function consumeInv(invRun,sub,ph){
   const eta=isFinite(ph.eta)?(ph.eta||0):0;
   const draw={};(ph.balance||[]).forEach(b=>{draw[b.res]=(b.stock||0)*eta;});
+  // Bits burned pre-produced by this phase's Frames/Wire crafts are invisible to `sub` (not a recipe
+  // input, so no cost line lists them) AND to `balance` (never a solver resource for these products).
+  // Without this the next phase re-nets against Bits stock this phase already spent, and ph.invStart
+  // reports an "on hand" figure the player doesn't have. ph.net is the post-inventory net, the same
+  // basis projNetVec folds these Bits in from.
+  draw.Bits=(draw.Bits||0)+preprodBitsOf(ph.net);
   ALLITEMS.forEach(it=>{invRun[it]=Math.max(0,(invRun[it]||0)-(sub[it]||0)-(draw[it]||0));});
+  // Credit the OVERSHOOT forward. A phase runs until its slowest item is done, so every item that
+  // finished earlier keeps producing to the end of the phase: rate×eta units made against net needed.
+  // Only "set & forget" overshoots meaningfully — it can't re-task a line that's finished its quota,
+  // so a 2000-Glass + 50-Bricks phase hands the next one hundreds of spare Bricks. Throwing those
+  // away made the next phase re-craft what the player already has sitting in storage. The splitting
+  // LP lands every item on the makespan, so this is ~0 there and split plans are unchanged.
+  ALLITEMS.forEach(it=>{
+    const made=((ph.rate&&ph.rate[it])||0)*eta, need=((ph.net&&ph.net[it])||0);
+    if(made>need)invRun[it]=(invRun[it]||0)+(made-need);});
 }
 function buildProjectPhases(seq,net,perProject){
   const layer=unlockLayers(perProject);
@@ -912,16 +957,32 @@ function buildProjectPhases(seq,net,perProject){
     }
     return phases;
   }
-  // sequenced: one project per phase, ordered by (unlock layer, manual priority, cheapest makespan)
+  // sequenced: one project per phase, ordered by (unlock layer, manual priority, cheapest makespan).
+  // Ranking cost is a makespan estimate, NOT the plan: it always runs the cheap splitting LP even in
+  // static mode (a full solveCore per project just to sort them would double the wall-clock for no
+  // change to the plan). Static mode does drop `avail` from the estimate though — see below.
   const invInit=invStart();
-  const cost=perProject.map(p=>{const ph=solvePhaseFor(projNetVec(p.sub,invInit),p.name,projAvailVec(p.sub,invInit));return ph.feasible?ph.eta:Infinity;});
+  // In "set & forget" the phases themselves never draw stock down (staticSchedule's documented
+  // limitation), so ranking them with an LP that DOES model drawdown scores a world the plan won't
+  // live in: a project sitting on a big stock of an intermediate reads nearly free and jumps the
+  // queue, while the phase that actually runs crafts every unit from scratch. Rank the same
+  // no-drawdown world the phases solve.
+  const rankModelsStock=S.projLineMode!=="static";
+  const cost=perProject.map(p=>{
+    const ph=solvePhaseFor(projNetVec(p.sub,invInit),p.name,rankModelsStock?projAvailVec(p.sub,invInit):null);
+    return ph.feasible?ph.eta:Infinity;});
   const order=perProject.map((p,i)=>({p,i})).sort((a,b)=>{
     if(layer[a.i]!==layer[b.i])return layer[a.i]-layer[b.i];   // unlock precedence (hard)
     const pa=a.p.prio,pb=b.p.prio;
     if(pa!=null&&pb!=null){if(pa!==pb)return pa-pb;}            // manual order, lower first
     else if(pa!=null)return -1;
     else if(pb!=null)return 1;
-    return cost[a.i]-cost[b.i];                                // else cheapest makespan
+    // else cheapest makespan. Infeasible/Gel-blocked projects cost Infinity and sink to the back of
+    // their layer; two of them compare equal rather than Infinity-Infinity = NaN (an inconsistent
+    // comparator, which V8's sort is free to turn into an arbitrary order).
+    const ca=cost[a.i],cb=cost[b.i];
+    if(!isFinite(ca)&&!isFinite(cb))return 0;
+    return ca-cb;
   });
   const invRun=invStart();let cum=0;const phases=[];
   order.forEach(({p})=>{
@@ -952,12 +1013,14 @@ function optimizeProjectTop(){
   const seq=S.projectSeq!==false&&perProject.length>1;
   // Static mode costs a full solveCore per phase, so share the user's max-solve-time across the phases
   // about to be solved — that setting should bound the WHOLE project solve, as it does in items mode
-  // (see _staticPhaseBudget). Sequencing gives exactly one phase per project; everything else is a
-  // single combined phase, except unlock waves, which can run a few phases and so may overshoot the
-  // budget by the wave count (bounded small — there are only three unlock materials). Split mode's LP
-  // is cheap enough not to need any of this.
+  // (see _staticPhaseBudget). Count the phases buildProjectPhases is about to produce: one per project
+  // when sequencing, one when gating is off, else one per distinct unlock layer. Waves used to divide
+  // by 1 and then run a full-budget solveCore per wave, overshooting the user's setting by the wave
+  // count. unlockLayers is cheap (a tiny DAG walk) and buildProjectPhases recomputes it anyway.
+  const phaseCount=seq?Math.max(1,perProject.length)
+    :(S.projectGate===false?1:Math.max(1,new Set(unlockLayers(perProject)).size));
   setStaticPhaseBudget(S.projLineMode==="static"
-    ? Math.floor(Math.max(200,Math.min(60000,num(S.solveBudget)||2000))/(seq?Math.max(1,perProject.length):1))
+    ? Math.floor(Math.max(200,Math.min(60000,num(S.solveBudget)||2000))/phaseCount)
     : 0);
   // Gel is forged natively by each phase's LP (vespium budget = a constrained resource), so there's
   // no line-reservation sweep — solve the phases directly.
@@ -970,7 +1033,14 @@ function optimizeProjectTop(){
   const infeasItems=[...new Set([].concat(...phases.map(ph=>ph.infeasItems||[])))];
   const atRiskItems=[...new Set([].concat(...phases.map(ph=>ph.atRisk||[])))];
   const main=phases[0]||{plan:[],balance:[],rate:{},demandItems:[],bottleneck:null};
-  return {empty:false,mode:"project",sequenced:seq,waved,single,phases,perProject,gross,net,
+  // sequenced/waved/single describe the SHAPE of this solve and other renderers depend on that: with
+  // one project left there is nothing to sequence, so `seq` is false and every phase-shaped readout
+  // is right. The header copy is a different question — it tells the user what their Shopping-list
+  // toggles are set to, and "all projects together" is a lie when the toggle says one-at-a-time.
+  // Carry the raw settings alongside so results.js can word the header from them (see projOrderMode).
+  return {empty:false,mode:"project",sequenced:seq,waved,single,
+    orderSeqSetting:S.projectSeq!==false,orderGateSetting:S.projectGate!==false,
+    phases,perProject,gross,net,
     plan:main.plan,balance:main.balance,
     demandItems:(seq||waved)?ALLITEMS.filter(it=>net[it]>1e-9):main.demandItems,
     rate:main.rate,bottleneck:main.bottleneck,eta,unsat,infeasItems,atRiskItems,feasible,
