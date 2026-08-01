@@ -83,6 +83,9 @@ function _solveSync(cb,reqId){
 }
 function solveError(msg){
   hideSolveSpinner();
+  // Clear the pending flag: renderProgress reads it as "a solve is in flight" and would otherwise
+  // show "recalculating…" forever after a solver exception (nothing else resets it on this path).
+  _solvePending=null;
   const el=document.getElementById("results"),stat=document.getElementById("solveStat");
   if(el)el.innerHTML=`<div class="notice warn"><b>Solver error.</b> ${String(msg).split("\n")[0]}</div>`;
   if(stat)stat.textContent="";
@@ -183,9 +186,13 @@ function staticIgnoresStockNote(res){
   const wasted=[];
   res.phases.forEach(ph=>{
     const inv0=ph.invStart||{},sub=ph.demandSub||{};
+    // projAvailVec, not a raw inv−sub subtraction: Bits' effective direct demand includes the
+    // Frames/Wire pre-produce fold-in, which projNetVec DOES net stock against in every mode. The
+    // raw subtraction called that stock "unused" and told the player to switch modes over Bits the
+    // plan was in fact already spending.
+    const av=(typeof projAvailVec==="function")?projAvailVec(sub,inv0):null;
     (ph.plan||[]).forEach(p=>(p.entries||[]).forEach(e=>{
-      const spare=(num(inv0[e.item])||0)-(sub[e.item]||0);
-      if(spare>1e-9&&wasted.indexOf(e.item)<0)wasted.push(e.item);}));
+      if(((av&&av[e.item])||0)>1e-9&&wasted.indexOf(e.item)<0)wasted.push(e.item);}));
   });
   if(!wasted.length)return "";
   return `<div class="notice info" style="font-size:11.5px"><b>Set &amp; forget crafts everything fresh.</b> You're holding <b>${wasted.join(", ")}</b>, but this plan won't draw your existing stock of ${wasted.length>1?"them":"it"} down — every line runs a single job start to finish. Switch to <b>Fastest</b> above to spend that stock instead.</div>`;
@@ -294,7 +301,7 @@ function renderProjectResults(res,el,stat){
       const items=ALLITEMS.filter(it=>(p.sub[it]||0)>0);
       let pdone=0;items.forEach(it=>{const r=res.rate[it]||0;if(r>1e-12){const d=(res.net[it]||0)/r;if(d>pdone)pdone=d;}});
       const needs=items.slice(0,6).map(it=>disp(p.sub[it])+" "+it).join(", ")+(items.length>6?" …":"");
-      bd+=`<tr><td>${p.name||"Project"}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
+      bd+=`<tr><td>${escapeAttr(p.name||"Project")}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
         <td style="color:var(--ink2);font-size:11.5px">${needs||"—"}</td>
         <td class="num mono">${items.length?fmtDuration(pdone):"—"}</td></tr>`;
     });
@@ -353,6 +360,10 @@ function renderResults(){
     // reqId check; clearing the callback covers the synchronous fallback; and the spinner that solve
     // put up has to come down with it, or Manual renders behind a permanent overlay.
     _solveReq++;_solvePending=null;hideSolveSpinner();
+    // Also terminate the worker itself: the reqId bump makes its answer unpaintable, but the solve
+    // keeps burning a core for up to the full budget, and a crash in that zombie would set
+    // _workerBroken and silently demote every future solve to the main thread.
+    if(_solveWorker){try{_solveWorker.terminate();}catch(e){}_solveWorker=null;}
     renderManual(el,stat);return;
   }
   // Off the main thread: a long solve (the user's max-solve-time budget) shows a spinner instead

@@ -290,6 +290,44 @@ const runner = `
       el.innerHTML.indexOf("won't draw your existing") < 0, "shown=false");
   }
 
+  /* ---- R1 (review follow-up): surplus Frames must be charged their pre-produced Bits --------
+   * The M1 overshoot credit hands the next phase spare Frames a static line kept crafting after the
+   * quota was met — but every one of those Frames burned 8 pre-produced Bits, and the draw only
+   * charged the Bits for the DEMANDED units. Without the surplus debit, phase 2's invStart.Bits is
+   * overstated by 8 × (surplus Frames) and phase 2 under-crafts Bits — H1 reintroduced sideways. */
+  {
+    const INV_BITS = 1e6;
+    const r = run([P("f","Frames",[["Frames",60],["Concrete",50000]],1),
+                   P("g","Glass",[["Glass",200]],2)],
+                  {projLineMode:"static", inventory:{Bits:INV_BITS}, gelVesp:0});
+    const ph = r.phases[0];
+    const surplus = it => Math.max(0, ((ph.rate&&ph.rate[it])||0)*ph.eta - ((ph.net&&ph.net[it])||0));
+    const expected = Math.max(0, INV_BITS
+      - ((ph.demandSub&&ph.demandSub.Bits)||0)                                   // direct Bits cost (none here)
+      - preprodBitsOf(ph.net)                                                    // Bits for the demanded Frames
+      + surplus("Bits")                                                          // real spare Bits the lines crafted
+      - preprodBitsOf({Frames:surplus("Frames"), Wire:surplus("Wire")}));        // Bits the SURPLUS Frames burned
+    const got = (r.phases[1].invStart&&r.phases[1].invStart.Bits)||0;
+    record("R1: phase 2's Bits on hand charges the surplus Frames' pre-produced Bits",
+      Math.abs(got - expected) <= 1e-6*Math.max(1,expected) && surplus("Frames") > 1,
+      "got=" + got.toFixed(2) + " expected=" + expected.toFixed(2) +
+      " surplusFrames=" + surplus("Frames").toFixed(2));
+  }
+
+  /* ---- R2 (review follow-up): the ignore-stock notice must not fire on Bits the plan IS using.
+   * Bits' effective direct demand includes the Frames fold-in, and projNetVec nets stock against it
+   * in every mode. Holding fewer Bits than the fold-in means that stock is genuinely being spent;
+   * the raw inv−sub test called it "unused" and told the player to switch modes for nothing. */
+  {
+    const r = run([P("f","Frames",[["Frames",60]])],
+                  {projLineMode:"static", inventory:{Bits:200}, gelVesp:0});   // 200 < 8×60: all spent
+    const el = document.getElementById("results"), stat = document.getElementById("solveStat");
+    renderProjectResults(r, el, stat);
+    record("R2: no false ignore-stock notice for Bits the fold-in already nets off",
+      el.innerHTML.indexOf("won't draw your existing") < 0,
+      "netBits=" + ((r.phases[0].net&&r.phases[0].net.Bits)||0));
+  }
+
   /* ---- H3: manual mode invalidates an in-flight solve --------------------------------------
    * renderResults returns early for manual mode, but a solve kicked off by the PREVIOUS render is
    * still running; its callback innerHTML-overwrites #results and the Manual panel vanishes.
