@@ -123,7 +123,7 @@ const forgieHr=r=>num(S.forgie&&S.forgie[r])||0;
 // Finally, a tie-break pass minimises total input shortfall among plans tied on the
 // objective, so a deficit the targets can't use (free to close from surplus feeders) gets
 // closed instead of left on the margin as a phantom "may-work" plan.
-function solveCore(targets,w,relProds,relRaws,timeBudget){
+function solveCore(targets,w,relProds,relRaws,timeBudget,tolOverride){
   // Vespium joins the resource set only when Gel is in the chain and the user has a budget; its
   // "free supply" is that budget, so the produced>=consumed balance enforces total burn <= income.
   const gelBudgetHr=relProds.includes(GEL)?gelVespBudgetHr():0;
@@ -131,7 +131,12 @@ function solveCore(targets,w,relProds,relRaws,timeBudget){
   const resIndex={};resources.forEach((r,i)=>resIndex[r]=i);
   const R=resources.length;
   const tIdx=targets.map(t=>resIndex[t]);
-  const tol=Math.max(0,Math.min(50,num(S.margin)||0))/100;
+  // tolOverride (fraction, not %) pins the feasibility tolerance regardless of the margin slider.
+  // Project mode's static schedule passes 0: the splitting LP it replaces never reads S.margin, so a
+  // "may-work" paper shortfall must not leak in through the mode switch — it would surface as a bogus
+  // teal "from stock" row (static mode never models stock drawdown) and consumeInv would then charge
+  // that phantom drawdown against inventory carried to later phases.
+  const tol=(tolOverride!=null)?Math.max(0,Math.min(0.5,tolOverride)):Math.max(0,Math.min(50,num(S.margin)||0))/100;
   // Active feasibility tolerance for the current search pass. The margin solve runs two passes
   // (strict tol=0, then the user's margin) so its result is monotone in margin — see the staged
   // search at the bottom of solveCore (issue #60).
@@ -746,7 +751,9 @@ function staticSchedule(net,targets){
   // proves out or its incumbent stops improving.
   const full=Math.max(200,Math.min(60000,num(S.solveBudget)||2000));
   const budget=_staticPhaseBudget>0?Math.min(full,Math.max(STATIC_PHASE_MIN_MS,_staticPhaseBudget)):full;
-  const sr=solveCore(targets,w,rc.prods,rc.raws,budget);
+  // tolOverride=0: strictly balanced, always — project phases never honor the "may-work" margin
+  // slider (the splitting LP doesn't either), so the mode switch can't change the feasibility contract.
+  const sr=solveCore(targets,w,rc.prods,rc.raws,budget,0);
   // Net per-hour rate of every resource in the solve. best.produced already includes the exogenous
   // supply baseline (Lil' Forgie, and the vespium budget), and subtracting consumption is what makes
   // an intermediate read as "what's left over for the target" — the same contract solvePhaseFor

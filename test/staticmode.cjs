@@ -119,6 +119,19 @@ const runner = `
     "staticEta=" + stat.eta.toFixed(4) + " splitEta=" + split.eta.toFixed(4) +
     " (+" + (100*(stat.eta/split.eta - 1)).toFixed(1) + "%)");
 
+  // ---- margin slider must NOT leak into a static project plan ----
+  // solveCore honors S.margin ("may-work" paper shortfalls) for items/credits mode, but project
+  // phases are strictly balanced — the splitting LP never reads the slider, so the mode switch must
+  // not change that contract (staticSchedule passes tolOverride=0). If it leaked, the shortfall
+  // would render as a bogus teal "from stock" row and consumeInv would charge phantom drawdown
+  // against inventory carried to later phases.
+  { S = base("static"); S.margin = 10; // 10% margin set — must be ignored by the project path
+    const m = optimize(); const mp = m.phases[0];
+    const worstShort = Math.max(0, ...(mp.balance || []).map(b => b.stock || 0));
+    record("static: margin slider ignored (no paper shortfall / phantom stock draw)",
+      m.feasible === true && worstShort <= 1e-6,
+      "margin=10% worstStockDraw=" + worstShort + " feasible=" + m.feasible); }
+
   // ---- the structural limit of never switching a line ----
   // A static plan can't time-share, so it needs at least one line per DISTINCT job in the chain.
   // Frames needs five (Ingots, Bits, Plates, Rods, Frames), so four lines is genuinely unbuildable
