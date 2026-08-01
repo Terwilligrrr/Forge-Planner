@@ -319,8 +319,20 @@ function projStepper(p,pi){
     <button class="iconbtn" data-psinc="${pi}" ${done>=span?"disabled":""} title="Mark one more level done">+</button>
   </span>`;
 }
+// The manual-order input. Numbered projects run FIRST, in numeric order; blank means "no opinion" and
+// the planner slots the project in after the numbered ones, cheapest first. Order is only consulted
+// when projects are completed one at a time, so it's disabled (and says why) when that's off —
+// otherwise it silently does nothing, which reads as a broken control. Same pattern as the
+// unlock-gating toggle in renderProjects().
+function projPrioField(p,pi){
+  const off=S.projectSeq===false;
+  const title=off
+    ? "Only used when “Complete projects one at a time” is on — turn it on in the toggle above to set an order."
+    : "Manual order — numbered projects run first, in numeric order (1, 2, 3…). Leave blank and the planner picks where it goes, after the numbered ones. Projects that unlock materials are always scheduled ahead of everything.";
+  return `<label class="proj-prio${off?" disabled":""}" title="${escapeAttr(title)}"><input type="number" class="pprio" min="1" step="1" inputmode="numeric" data-pprio="${pi}" value="${p.prio!=null?p.prio:""}" placeholder="–"${off?" disabled":""}>order</label>`;
+}
 // Compact card for a catalog-sourced project: name is a fixed label, costs are
-// read-only, user only controls on/off, level range, "1st", and remove. Reuses
+// read-only, user only controls on/off, level range, order, and remove. Reuses
 // the same data-* hooks as the editable card so existing handlers apply.
 function compactProjCard(p,pi){
   const lv=p.levels||[];
@@ -336,7 +348,7 @@ function compactProjCard(p,pi){
       <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule">
       <span class="pname-static">${escapeAttr(p.name)}${desc}</span>
       <div class="proj-tools">
-        <label class="proj-prio" title="Manual order — type 1, 2, 3… to set the sequence; blank lets the planner pick. Material unlocks are always ordered first."><input type="number" class="pprio" min="1" step="1" inputmode="numeric" data-pprio="${pi}" value="${p.prio!=null?p.prio:""}" placeholder="–">order</label>
+        ${projPrioField(p,pi)}
         ${range}
         ${projStepper(p,pi)}
         <button class="iconbtn" data-pdel="${pi}" title="Remove from list">×</button>
@@ -362,7 +374,7 @@ function projCard(p,pi){
       <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule">
       <input type="text" class="pname" data-pname="${pi}" value="${escapeAttr(p.name)}" placeholder="Project name">
       <div class="proj-tools">
-        <label class="proj-prio" title="Manual order — type 1, 2, 3… to set the sequence; blank lets the planner pick. Material unlocks are always ordered first."><input type="number" class="pprio" min="1" step="1" inputmode="numeric" data-pprio="${pi}" value="${p.prio!=null?p.prio:""}" placeholder="–">order</label>
+        ${projPrioField(p,pi)}
         <span class="proj-lvls">lv <input type="number" min="1" step="1" data-pfrom="${pi}" value="${p.from||1}"> → <input type="number" min="1" step="1" data-pto="${pi}" value="${p.to||lv.length||1}"></span>
         ${projStepper(p,pi)}
         <button class="iconbtn" data-pdup="${pi}" title="Duplicate" style="font-size:13px">⧉</button>
@@ -506,17 +518,24 @@ function renderProgress(){
   }
   let totalLv=0,doneLv=0;
   active.forEach(p=>{const {span}=projSpan(p);totalLv+=span;doneLv+=projDone(p);});
-  const res=optimizeProjectTop();
+  // Read the CACHED project solve rather than running one. This was the last synchronous optimize()
+  // in the app: it froze the main thread for the whole solve budget, and because every chip click
+  // also calls scheduleSolve(), each click solved the same plan twice — once blocking, once in the
+  // worker. `renderT` (a debounce is queued) or `_solvePending` (a worker solve is in flight, from
+  // results.js) means the cache no longer matches the state the user is looking at, so the eta reads
+  // "recalculating…" until renderProjectResults repaints this modal with the real answer.
+  const solving=(renderT!=null)||(_solvePending!=null);
+  const res=(S.mode==="project"&&!solving)?_lastProjectRes:null;
   const remLv=totalLv-doneLv;
   const pct=totalLv?Math.round(doneLv/totalLv*100):0;
-  const etaTxt=(res&&!res.empty&&remLv>0)?fmtDuration(res.eta):(remLv>0?"—":"all done 🎉");
+  const etaTxt=remLv<=0?"all done 🎉":((res&&!res.empty)?fmtDuration(res.eta):"recalculating…");
   sum.innerHTML=`
     <div class="prog-bar-wrap"><div class="prog-bar" style="width:${pct}%"></div></div>
     <div class="prog-metrics">
       <div class="prog-metric"><div class="pm-v">${doneLv}/${totalLv}</div><div class="pm-l">levels done</div></div>
       <div class="prog-metric"><div class="pm-v">${remLv}</div><div class="pm-l">levels left</div></div>
       <div class="prog-metric"><div class="pm-v">${etaTxt}</div><div class="pm-l">time remaining</div></div>
-    </div>${res&&!res.empty&&!res.feasible&&remLv>0?`<div class="notice warn" style="margin:10px 0 0;font-size:11.5px">Plan isn't fully sustainable with current lines — see the main panel for blocked items.</div>`:""}`;
+    </div>${(res&&!res.empty&&!res.feasible&&remLv>0)?`<div class="notice warn" style="margin:10px 0 0;font-size:11.5px">Plan isn't fully sustainable with current lines — see the main panel for blocked items.</div>`:""}`;
   list.innerHTML=active.map(p=>{
     const {from,to,span}=projSpan(p);
     const done=projDone(p);
@@ -540,7 +559,9 @@ function setProjDone(pid,newDone){
   const p=(S.projects||[]).find(x=>x.id===pid);if(!p)return;
   const {span}=projSpan(p);
   p.done=Math.max(0,Math.min(span,Math.floor(newDone)));
-  save();renderProgress();scheduleSolve();
+  // scheduleSolve BEFORE renderProgress: the modal reads renderT to know the cached plan it's about
+  // to print is already out of date, and shows "recalculating…" instead of last click's eta.
+  save();scheduleSolve();renderProgress();
 }
 const progModal=document.getElementById("progModal");
 function openProgress(){renderProgress();progModal.hidden=false;}
@@ -564,7 +585,7 @@ document.getElementById("progResetAll").addEventListener("click",()=>{
   if(!(S.projects||[]).some(p=>projDone(p)>0))return;
   if(!confirm("Reset completed-level progress on all projects?"))return;
   (S.projects||[]).forEach(p=>{p.done=0;});
-  save();renderProgress();scheduleSolve();
+  save();scheduleSolve();renderProgress();   // solve first so the modal knows its cached eta is stale
 });
 
 /* ---------- Step-by-step plan modal ---------- */
@@ -637,6 +658,15 @@ function stepPlanHtml(res){
       : `<div class="step-h"><b>Set all lines like this and run</b> <span class="proj-mini">· ~${fmtDuration(ph.eta)} · finish by </span><span class="step-clock">~${fmtClock(pStart+(ph.eta||0))}</span></div>`;
     if(!ph.feasible)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">Can't fully produce this one with the current lines${ph.unsat&&ph.unsat.length?" — "+ph.unsat.join(", ")+" need Gel":""}.</div>`;
     if(ph.atRisk&&ph.atRisk.length)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">No line here is crafting ${ph.atRisk.join(", ")} — this plan is spending down your current stock of ${ph.atRisk.length>1?"them":"it"} instead. Once that stock is gone, this schedule stops working.</div>`;
+    // Gel note, per phase. The plan-wide note (results.js) is derived from phases[0] alone, so in a
+    // multi-phase plan it goes silent whenever a LATER phase is the one forging Gel, and overstates
+    // things when phase 1 forges some — lines are re-assigned every phase, so one phase's line count
+    // and burn rate describe that phase only. results.js suppresses the top-level note in these modes
+    // and each card carries its own, next to the lines the note is actually talking about.
+    if((res.sequenced||res.waved)&&typeof gelReservedFromPlan==="function"&&typeof gelReservedNote==="function"){
+      const phGel=gelReservedFromPlan(ph.plan);
+      if(phGel)h+=gelReservedNote(phGel);
+    }
     // Set & forget only: the whole point of the mode is that items land in demand ratio, so show WHEN
     // each one actually lands. Finish = what's still needed / the rate the plan makes it at, from the
     // same numbers the phase's eta comes from (eta is just the largest of these). Items with rate 0

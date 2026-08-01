@@ -83,6 +83,9 @@ function _solveSync(cb,reqId){
 }
 function solveError(msg){
   hideSolveSpinner();
+  // Clear the pending flag: renderProgress reads it as "a solve is in flight" and would otherwise
+  // show "recalculating…" forever after a solver exception (nothing else resets it on this path).
+  _solvePending=null;
   const el=document.getElementById("results"),stat=document.getElementById("solveStat");
   if(el)el.innerHTML=`<div class="notice warn"><b>Solver error.</b> ${String(msg).split("\n")[0]}</div>`;
   if(stat)stat.textContent="";
@@ -150,6 +153,50 @@ function projectForgieNote(res){
   const parts=made.map(it=>`<b>${disp(num(S.forgie[it])||0)}</b>/hr ${it}`).join(", ");
   return `<div class="notice info" style="font-size:11.5px"><b>Lil' Forgie</b> is passively supplying ${parts} — already credited toward these projects, so it's crafting you don't have to do.</div>`;
 }
+// Which ORDER the user asked for, as opposed to the shape this particular solve came out as.
+// res.sequenced/waved/single describe the structure — with only one project left there is nothing to
+// sequence, so `sequenced` goes false, and every phase-shaped readout downstream is right to follow
+// it. The header is different: it reports what the Shopping-list toggles say, and "all projects
+// together" is simply untrue when the toggle reads one-at-a-time. optimizeProjectTop carries the raw
+// settings through as orderSeqSetting/orderGateSetting; older cached results without them fall back
+// to the structural flags, so a stale repaint still words itself sensibly.
+function projOrderMode(res){
+  const seq=(res.orderSeqSetting!=null)?!!res.orderSeqSetting:!!res.sequenced;
+  if(seq)return "seq";
+  const gateOff=(res.orderGateSetting!=null)?!res.orderGateSetting:!!res.single;
+  if(gateOff)return "single";
+  return (res.phases&&res.phases.length>1)?"waves":"together";
+}
+function projOrderHeader(res){
+  switch(projOrderMode(res)){
+    case "seq":return 'Order: <b style="color:var(--ink2)">one project at a time</b> — unlocks first, then your order numbers, then cheapest. Change in Shopping list.';
+    case "single":return 'Order: <b style="color:var(--ink2)">all projects in one phase</b> — unlock ordering off. Change in Shopping list.';
+    case "waves":return 'Order: <b style="color:var(--ink2)">all together, in unlock waves</b> — material unlocks first, then the rest. Change in Shopping list.';
+    default:return 'Order: <b style="color:var(--ink2)">all projects together</b> (fastest total). Change in Shopping list.';
+  }
+}
+// "Set & forget" solves a world with no stock drawdown at all (staticSchedule's documented
+// limitation), so a player sitting on a pile of Ingots still gets lines assigned to craft Ingots from
+// scratch — the one behaviour of the mode that looks like a bug rather than a trade-off. Fire a
+// single notice when the plan is actually doing that: an item some line PRODUCES, of which the player
+// holds more than this phase's own direct demand for it (below that, the stock is already netted off
+// and genuinely being used). Naming the items keeps it concrete; one notice keeps it out of the way.
+function staticIgnoresStockNote(res){
+  if(S.projLineMode!=="static"||!res.phases)return "";
+  const wasted=[];
+  res.phases.forEach(ph=>{
+    const inv0=ph.invStart||{},sub=ph.demandSub||{};
+    // projAvailVec, not a raw inv−sub subtraction: Bits' effective direct demand includes the
+    // Frames/Wire pre-produce fold-in, which projNetVec DOES net stock against in every mode. The
+    // raw subtraction called that stock "unused" and told the player to switch modes over Bits the
+    // plan was in fact already spending.
+    const av=(typeof projAvailVec==="function")?projAvailVec(sub,inv0):null;
+    (ph.plan||[]).forEach(p=>(p.entries||[]).forEach(e=>{
+      if(((av&&av[e.item])||0)>1e-9&&wasted.indexOf(e.item)<0)wasted.push(e.item);}));
+  });
+  if(!wasted.length)return "";
+  return `<div class="notice info" style="font-size:11.5px"><b>Set &amp; forget crafts everything fresh.</b> You're holding <b>${wasted.join(", ")}</b>, but this plan won't draw your existing stock of ${wasted.length>1?"them":"it"} down — every line runs a single job start to finish. Switch to <b>Fastest</b> above to spend that stock instead.</div>`;
+}
 function renderProjectResults(res,el,stat){
   _lastProjectRes=res;
   // Seed the plan-start anchor once, the first time a real plan exists (issue #87 item 1) — moved here
@@ -176,7 +223,7 @@ function renderProjectResults(res,el,stat){
   // Header: ordering note + Track-progress opener. The step plan below is the main event, so there's
   // no longer a "Step-by-step" button — this panel *is* it.
   html+=`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-    <div class="proj-mini" style="font-size:11.5px">${res.sequenced?'Order: <b style="color:var(--ink2)">one project at a time</b> — unlocks first, then your order, then cheapest. Change in Shopping list.':res.waved?'Order: <b style="color:var(--ink2)">all together, in unlock waves</b> — material unlocks first, then the rest. Change in Shopping list.':res.single?'Order: <b style="color:var(--ink2)">all projects in one phase</b> — unlock ordering off. Change in Shopping list.':'Order: <b style="color:var(--ink2)">all projects together</b> (fastest total). Change in Shopping list.'}</div>
+    <div class="proj-mini" style="font-size:11.5px">${projOrderHeader(res)}</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn primary" id="btnProgress">Track progress</button>
     </div></div>`;
@@ -186,6 +233,7 @@ function renderProjectResults(res,el,stat){
   // Key notices — the ones that change what you actually do. The old verbose "Project plan." explainer
   // is dropped; the step-plan intro below already tells you how to run it.
   html+=projectForgieNote(res);
+  html+=staticIgnoresStockNote(res);
   if(res.waved)html+=`<div class="notice info" style="font-size:11.5px"><b>Unlock-aware order.</b> Some projects unlock materials others need (Frames, Gel, Wire), so this is split into <b>${res.phases.length} waves</b> — finish each wave before starting the next. Everything within a wave is crafted together.</div>`;
   if(res.unsat&&res.unsat.length){
     const gelInc=Math.max(0,num(S.gelVesp)||0)>0;
@@ -202,10 +250,12 @@ function renderProjectResults(res,el,stat){
     html+=`<div class="notice warn"><b>Can't sustainably produce:</b> ${res.infeasItems.join(", ")}. Raise a line's max compression, add a line, or check recipe costs — the time below excludes these.${staticHint}</div>`;
   }
   if(res.atRiskItems&&res.atRiskItems.length)html+=`<div class="notice warn"><b>Relies entirely on stock:</b> ${res.atRiskItems.join(", ")}. No line is crafting ${res.atRiskItems.length>1?"these":"this"} — the plan is spending down your current inventory to cover them. Once it runs out you'll need dedicated crafters.</div>`;
-  // Summary metrics
+  // Summary metrics. The "how" caption reads off the user's order SETTING (see projOrderMode), not
+  // this solve's shape — same reason as the header above.
+  const om=projOrderMode(res);
   html+=`<div class="metrics">
-    <div class="metric"><div class="l">Total time</div><div class="v">${fmtDuration(res.eta)}</div><div class="u">${res.sequenced?"to finish every project":"to finish all ticked projects"}</div></div>
-    <div class="metric"><div class="l">Projects</div><div class="v">${res.perProject.length}</div><div class="u">${res.sequenced?"one at a time":res.waved?res.phases.length+" unlock waves":res.single?"all in one phase":"scheduled together"}</div></div>
+    <div class="metric"><div class="l">Total time</div><div class="v">${fmtDuration(res.eta)}</div><div class="u">${om==="seq"?"to finish every project":"to finish all ticked projects"}</div></div>
+    <div class="metric"><div class="l">Projects</div><div class="v">${res.perProject.length}</div><div class="u">${om==="seq"?"one at a time":om==="waves"?res.phases.length+" unlock waves":om==="single"?"all in one phase":"scheduled together"}</div></div>
     ${!res.sequenced&&!res.waved&&res.bottleneck?`<div class="metric"><div class="l">Bottleneck</div><div class="v" style="font-size:17px">${res.bottleneck}</div><div class="u">sets the finish time</div></div>`:""}
   </div>`;
   // Quick project controls (on/off, level range, mark done) — collapsed so the plan stays the hero.
@@ -251,7 +301,7 @@ function renderProjectResults(res,el,stat){
       const items=ALLITEMS.filter(it=>(p.sub[it]||0)>0);
       let pdone=0;items.forEach(it=>{const r=res.rate[it]||0;if(r>1e-12){const d=(res.net[it]||0)/r;if(d>pdone)pdone=d;}});
       const needs=items.slice(0,6).map(it=>disp(p.sub[it])+" "+it).join(", ")+(items.length>6?" …":"");
-      bd+=`<tr><td>${p.name||"Project"}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
+      bd+=`<tr><td>${escapeAttr(p.name||"Project")}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
         <td style="color:var(--ink2);font-size:11.5px">${needs||"—"}</td>
         <td class="num mono">${items.length?fmtDuration(pdone):"—"}</td></tr>`;
     });
@@ -278,11 +328,23 @@ function renderProjectResults(res,el,stat){
       bd+=`</tbody></table>`;
     }
   }
-  const gelNote=gelReservedNote(res.gelReserved);
+  // res.gelReserved is derived from phases[0]'s plan alone, which is fine for the single-phase modes
+  // and a lie for the multi-phase ones: it goes silent when a LATER phase is the one forging Gel, and
+  // when phase 1 does forge some it presents that phase's line count as if it applied to the whole
+  // plan. Rather than aggregate figures that mean nothing together (lines are re-assigned every
+  // phase; the burn rates apply over different spans), each phase card in the step plan carries its
+  // own Gel note — so suppress the single top-level one whenever there are phases to disagree about.
+  const gelNote=(res.sequenced||res.waved)?"":gelReservedNote(res.gelReserved);
   if(gelNote)bd+=gelNote;
   html+=`<details class="cat-panel breakdown-panel" ${_breakdownOpen?"open":""}><summary data-paneltoggle="breakdown"><span class="cat-sum-lbl">Full breakdown — demand, line assignment, resource balance</span><span class="cat-sum-meta">the numbers</span></summary><div class="panel-pad">${bd}</div></details>`;
   el.innerHTML=html;
   stat.textContent="solved in "+(res.ms||0).toFixed(1)+" ms";
+  // The progress tracker shows a "time remaining" built from this same result, and it no longer
+  // solves for itself (it would block the main thread and duplicate this very solve). If it's open,
+  // it's showing "recalculating…" right now — repaint it with the answer that just landed. Safe from
+  // recursion precisely because renderProgress only reads the cache _lastProjectRes was set from.
+  const pm=document.getElementById("progModal");
+  if(pm&&!pm.hidden&&typeof renderProgress==="function")renderProgress();
 }
 
 
@@ -290,7 +352,20 @@ function renderResults(){
   if(typeof clearStaleUI==="function")clearStaleUI();   // results are about to reflect current inputs
   const el=document.getElementById("results");
   const stat=document.getElementById("solveStat");
-  if(S.mode==="manual"){renderManual(el,stat);return;}
+  if(S.mode==="manual"){
+    // Manual paints synchronously and returns — but a solve started by the PREVIOUS render is very
+    // likely still in flight (that's the whole point of the worker), and when it lands its callback
+    // innerHTML-overwrites #results with an optimizer plan, wiping the Manual panel the user is
+    // looking at. Bumping the request id is what makes the worker's late message get dropped on its
+    // reqId check; clearing the callback covers the synchronous fallback; and the spinner that solve
+    // put up has to come down with it, or Manual renders behind a permanent overlay.
+    _solveReq++;_solvePending=null;hideSolveSpinner();
+    // Also terminate the worker itself: the reqId bump makes its answer unpaintable, but the solve
+    // keeps burning a core for up to the full budget, and a crash in that zombie would set
+    // _workerBroken and silently demote every future solve to the main thread.
+    if(_solveWorker){try{_solveWorker.terminate();}catch(e){}_solveWorker=null;}
+    renderManual(el,stat);return;
+  }
   // Off the main thread: a long solve (the user's max-solve-time budget) shows a spinner instead
   // of freezing. solveAsync ignores superseded solves, so only the latest request paints.
   solveAsync(res=>{if(res)renderSolveResult(res,el,stat);});
