@@ -332,6 +332,12 @@ function renderProjectResults(res,el,stat){
   html+=`<details class="cat-panel breakdown-panel" ${_breakdownOpen?"open":""}><summary data-paneltoggle="breakdown"><span class="cat-sum-lbl">Full breakdown — demand, line assignment, resource balance</span><span class="cat-sum-meta">the numbers</span></summary><div class="panel-pad">${bd}</div></details>`;
   el.innerHTML=html;
   stat.textContent="solved in "+(res.ms||0).toFixed(1)+" ms";
+  // The progress tracker shows a "time remaining" built from this same result, and it no longer
+  // solves for itself (it would block the main thread and duplicate this very solve). If it's open,
+  // it's showing "recalculating…" right now — repaint it with the answer that just landed. Safe from
+  // recursion precisely because renderProgress only reads the cache _lastProjectRes was set from.
+  const pm=document.getElementById("progModal");
+  if(pm&&!pm.hidden&&typeof renderProgress==="function")renderProgress();
 }
 
 

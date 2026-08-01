@@ -506,17 +506,24 @@ function renderProgress(){
   }
   let totalLv=0,doneLv=0;
   active.forEach(p=>{const {span}=projSpan(p);totalLv+=span;doneLv+=projDone(p);});
-  const res=optimizeProjectTop();
+  // Read the CACHED project solve rather than running one. This was the last synchronous optimize()
+  // in the app: it froze the main thread for the whole solve budget, and because every chip click
+  // also calls scheduleSolve(), each click solved the same plan twice — once blocking, once in the
+  // worker. `renderT` (a debounce is queued) or `_solvePending` (a worker solve is in flight, from
+  // results.js) means the cache no longer matches the state the user is looking at, so the eta reads
+  // "recalculating…" until renderProjectResults repaints this modal with the real answer.
+  const solving=(renderT!=null)||(_solvePending!=null);
+  const res=(S.mode==="project"&&!solving)?_lastProjectRes:null;
   const remLv=totalLv-doneLv;
   const pct=totalLv?Math.round(doneLv/totalLv*100):0;
-  const etaTxt=(res&&!res.empty&&remLv>0)?fmtDuration(res.eta):(remLv>0?"—":"all done 🎉");
+  const etaTxt=remLv<=0?"all done 🎉":((res&&!res.empty)?fmtDuration(res.eta):"recalculating…");
   sum.innerHTML=`
     <div class="prog-bar-wrap"><div class="prog-bar" style="width:${pct}%"></div></div>
     <div class="prog-metrics">
       <div class="prog-metric"><div class="pm-v">${doneLv}/${totalLv}</div><div class="pm-l">levels done</div></div>
       <div class="prog-metric"><div class="pm-v">${remLv}</div><div class="pm-l">levels left</div></div>
       <div class="prog-metric"><div class="pm-v">${etaTxt}</div><div class="pm-l">time remaining</div></div>
-    </div>${res&&!res.empty&&!res.feasible&&remLv>0?`<div class="notice warn" style="margin:10px 0 0;font-size:11.5px">Plan isn't fully sustainable with current lines — see the main panel for blocked items.</div>`:""}`;
+    </div>${(res&&!res.empty&&!res.feasible&&remLv>0)?`<div class="notice warn" style="margin:10px 0 0;font-size:11.5px">Plan isn't fully sustainable with current lines — see the main panel for blocked items.</div>`:""}`;
   list.innerHTML=active.map(p=>{
     const {from,to,span}=projSpan(p);
     const done=projDone(p);
@@ -540,7 +547,9 @@ function setProjDone(pid,newDone){
   const p=(S.projects||[]).find(x=>x.id===pid);if(!p)return;
   const {span}=projSpan(p);
   p.done=Math.max(0,Math.min(span,Math.floor(newDone)));
-  save();renderProgress();scheduleSolve();
+  // scheduleSolve BEFORE renderProgress: the modal reads renderT to know the cached plan it's about
+  // to print is already out of date, and shows "recalculating…" instead of last click's eta.
+  save();scheduleSolve();renderProgress();
 }
 const progModal=document.getElementById("progModal");
 function openProgress(){renderProgress();progModal.hidden=false;}
@@ -564,7 +573,7 @@ document.getElementById("progResetAll").addEventListener("click",()=>{
   if(!(S.projects||[]).some(p=>projDone(p)>0))return;
   if(!confirm("Reset completed-level progress on all projects?"))return;
   (S.projects||[]).forEach(p=>{p.done=0;});
-  save();renderProgress();scheduleSolve();
+  save();scheduleSolve();renderProgress();   // solve first so the modal knows its cached eta is stale
 });
 
 /* ---------- Step-by-step plan modal ---------- */
@@ -637,6 +646,15 @@ function stepPlanHtml(res){
       : `<div class="step-h"><b>Set all lines like this and run</b> <span class="proj-mini">· ~${fmtDuration(ph.eta)} · finish by </span><span class="step-clock">~${fmtClock(pStart+(ph.eta||0))}</span></div>`;
     if(!ph.feasible)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">Can't fully produce this one with the current lines${ph.unsat&&ph.unsat.length?" — "+ph.unsat.join(", ")+" need Gel":""}.</div>`;
     if(ph.atRisk&&ph.atRisk.length)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">No line here is crafting ${ph.atRisk.join(", ")} — this plan is spending down your current stock of ${ph.atRisk.length>1?"them":"it"} instead. Once that stock is gone, this schedule stops working.</div>`;
+    // Gel note, per phase. The plan-wide note (results.js) is derived from phases[0] alone, so in a
+    // multi-phase plan it goes silent whenever a LATER phase is the one forging Gel, and overstates
+    // things when phase 1 forges some — lines are re-assigned every phase, so one phase's line count
+    // and burn rate describe that phase only. results.js suppresses the top-level note in these modes
+    // and each card carries its own, next to the lines the note is actually talking about.
+    if((res.sequenced||res.waved)&&typeof gelReservedFromPlan==="function"&&typeof gelReservedNote==="function"){
+      const phGel=gelReservedFromPlan(ph.plan);
+      if(phGel)h+=gelReservedNote(phGel);
+    }
     // Set & forget only: the whole point of the mode is that items land in demand ratio, so show WHEN
     // each one actually lands. Finish = what's still needed / the rate the plan makes it at, from the
     // same numbers the phase's eta comes from (eta is just the largest of these). Items with rate 0
