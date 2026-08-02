@@ -8,6 +8,28 @@ let _lastItemsCreditsRes=null;   // items/credits solve result, cached so "Copy 
 // by the delegated #results click handler in events.js.
 let _projAdjustOpen=false;   // "Adjust project levels & completion" disclosure
 let _breakdownOpen=false;    // "Full breakdown — demand, line assignment, resource balance" disclosure
+function resultsTableName(table){
+  const headings=Array.from(table.querySelectorAll("th")).map(th=>th.textContent.trim()).join(" ");
+  if(/Line/.test(headings)&&/Job/.test(headings))return "Line assignment table";
+  if(/Resource/.test(headings)&&/Surplus|Consumed/.test(headings))return "Resource balance table";
+  if(/Credits \/hr/.test(headings))return "Credits comparison table";
+  if(/Project/.test(headings)&&/Needs/.test(headings))return "Project schedule table";
+  return "Planner results table";
+}
+function enhanceResultTables(){
+  const container=document.getElementById("results");if(!container)return;
+  Array.from(container.querySelectorAll("table")).forEach(table=>{
+    if(table.parentElement&&table.parentElement.classList.contains("table-scroll"))return;
+    const wrapper=document.createElement("div");
+    table.before(wrapper);wrapper.appendChild(table);
+    markTableScroller(wrapper,resultsTableName(table));
+  });
+}
+if(typeof MutationObserver!=="undefined"){
+  const resultTableObserver=new MutationObserver(enhanceResultTables);
+  const observedResults=document.getElementById("results");
+  if(observedResults)resultTableObserver.observe(observedResults,{childList:true,subtree:true});
+}
 // Plan start → a datetime-local value (or "" for live "now"). Shared with the inline anchor renderer.
 function fmtDatetimeLocal(ms){
   const d=new Date(ms);if(isNaN(d.getTime()))return "";
@@ -26,104 +48,63 @@ function projPlanAnchorHtml(){
     <span class="proj-mini">clock times count from here</span>
   </div>`;
 }
-// How each line is used across a phase (S.projLineMode). "Fastest" is the makespan LP, where a line
-// may split its time between jobs — the quickest finish, but you have to come back and switch it
-// mid-run. "Set & forget" pins one job per line for the whole phase, picked so every demanded item
-// finishes at about the same time: a bit slower overall, nothing to babysit. Reuses the header's
-// .modesw pill styling; clicks are handled by the delegated #results handler in events.js.
-function projLineModeHtml(){
-  const stat=S.projLineMode==="static";
-  return `<div class="line-mode">
-    <span class="line-mode-l">Line plan</span>
-    <div class="modesw">
-      <button data-linemode="split" class="${stat?"":"on"}" title="Lines may split their time between jobs to finish the phase as fast as possible — you switch them part-way through.">Fastest (lines switch jobs)</button>
-      <button data-linemode="static" class="${stat?"on":""}" title="Each line runs a single job the whole phase — slightly slower, no mid-run switching.">Set &amp; forget (one job per line)</button>
-    </div>
-  </div>`;
-}
 
-/* ---------- async solve via Web Worker ----------
-   The solve runs off the main thread so a long budget shows a spinner instead of freezing. Each
-   request gets an id; results from superseded requests are dropped. A new request terminates the
-   in-flight worker (true cancellation) rather than queuing behind it. Falls back to a synchronous
-   solve if Workers are unavailable (e.g. opened over file://) or the worker fails to start. */
-let _solveWorker=null,_solveReq=0,_solvePending=null,_workerBroken=false;
-function _spawnSolveWorker(){
-  const w=new Worker("js/solver.worker.js");
-  w.onmessage=ev=>{const d=ev.data||{};
-    if(d.reqId!==_solveReq)return;            // a newer solve superseded this one
-    hideSolveSpinner();const cb=_solvePending;_solvePending=null;
-    if(d.error){solveError(d.error);return;}
-    // Copy the worker's updated line-stability cache back to the main thread (issue #87 item 5): the
-    // worker is discarded after each solve, so the main thread owns the cache across solves.
-    if(d.res&&d.res.__stab&&typeof setLineStability==="function"){setLineStability(d.res.__stab);delete d.res.__stab;}
-    if(cb)cb(d.res);};
-  w.onerror=()=>{_workerBroken=true;try{w.terminate();}catch(e){}_solveWorker=null;
-    if(_solvePending){const cb=_solvePending;_solveSync(cb,_solveReq);}};
-  return w;
-}
-function solveAsync(cb){
-  const reqId=++_solveReq;_solvePending=cb;
-  showSolveSpinner();
-  if(_workerBroken||typeof Worker==="undefined"){_solveSync(cb,reqId);return;}
-  try{
-    if(_solveWorker)_solveWorker.terminate();   // cancel any in-flight solve
-    _solveWorker=_spawnSolveWorker();
-    const stab=(typeof getLineStability==="function")?getLineStability():null;
-    _solveWorker.postMessage({reqId,state:JSON.parse(JSON.stringify(S)),budget:Math.max(200,Math.min(60000,num(S.solveBudget)||2000)),stab});
-  }catch(e){_workerBroken=true;_solveSync(cb,reqId);}
-}
-// Synchronous fallback. The 0ms defer lets the spinner paint before the (briefly blocking) solve.
-function _solveSync(cb,reqId){
-  setTimeout(()=>{
-    if(reqId!==_solveReq)return;               // superseded while waiting
-    let res=null;try{res=optimize();}catch(e){solveError((e&&e.stack)||String(e));return;}
-    hideSolveSpinner();_solvePending=null;if(cb)cb(res);
-  },0);
-}
 function solveError(msg){
-  hideSolveSpinner();
-  // Clear the pending flag: renderProgress reads it as "a solve is in flight" and would otherwise
-  // show "recalculating…" forever after a solver exception (nothing else resets it on this path).
-  _solvePending=null;
   const el=document.getElementById("results"),stat=document.getElementById("solveStat");
-  if(el)el.innerHTML=`<div class="notice warn"><b>Solver error.</b> ${String(msg).split("\n")[0]}</div>`;
-  if(stat)stat.textContent="";
+  if(el){
+    const notice=domElement("div","notice warn");
+    notice.append(domElement("b","","Solver error."),document.createTextNode(" "+String(msg).split("\n")[0]));
+    el.replaceChildren(notice);
+  }
+  if(stat)stat.textContent="Solve failed. Check the message below and try again.";
 }
-function showSolveSpinner(){const o=document.getElementById("solveOverlay");if(o)o.hidden=false;}
-function hideSolveSpinner(){const o=document.getElementById("solveOverlay");if(o)o.hidden=true;}
-// One-line summary of the Gel the planner reserved (compression auto-picked per line), and how
-// much of the vespium income it spends — shown under the plan in every mode.
-function gelReservedNote(gr){
-  if(!gr||!gr.lines)return "";
-  const inc=Math.max(0,num(S.gelVesp)||0)*60;
-  const vesp=gr.vespHr!=null?` — burning <b>${disp(gr.vespHr)}</b>${inc>0?" of your <b>"+disp(inc)+"</b>":""} vespium/hr`:"";
-  return `<div class="notice info" style="font-size:11.5px"><b>${gr.lines}</b> line${gr.lines>1?"s":""} on Gel (compression auto-picked) → <b>${disp(gr.outHr)}</b> Gel/hr${vesp}, fed into the plan.</div>`;
+function resultMinedUsage(res){
+  if(res&&Array.isArray(res.minedUsage))return res.minedUsage;
+  // Adapter for cached/legacy results that predate the generic minedUsage shape.
+  const gr=res&&res.gelReserved;
+  return gr&&gr.lines?[{item:GEL,resource:VESP,lines:gr.lines,outHr:gr.outHr,inputHr:gr.vespHr}]:[];
+}
+// Summary of every mined craft in a plan and the exact independent income it consumes.
+function minedUsageNote(usages){
+  if(!Array.isArray(usages)||!usages.length)return "";
+  const rows=usages.map(use=>{const inc=minedBudgetHr(use.resource),lines=use.lines||0,budgeted=isMinedResource(use.resource);
+    return `<b>${lines}</b> line${lines===1?"":"s"} on <b>${use.item}</b> → <b>${disp(use.outHr||0)}</b>/hr, consuming <b>${disp(use.inputHr||0)}</b>${budgeted&&inc>0?" of your <b>"+disp(inc)+"</b>":""} ${use.resource}/hr${budgeted?"":" (informational)"}`;
+  });
+  return `<div class="notice info" style="font-size:11.5px">${rows.join("<br>")}</div>`;
+}
+function informationalMinedParts(item,lvl,craftsHr){
+  const cfg=MINED_CRAFTS[item];if(!cfg)return [];
+  const costs=minedCost(item,lvl);
+  return Object.keys(cfg.informationalCosts||{}).map(resource=>disp((costs[resource]||0)*craftsHr)+" "+resource+" (informational)");
 }
 // Explains any lines the plan left idle. A line goes idle when throughput is capped by a
-// bottleneck elsewhere — a material input, or (in project mode) the Gel/vespium budget — so the
+// bottleneck elsewhere — an ordinary input or a craft's mined-income budget — so the
 // spare capacity can't make anything that finishes the plan sooner. It's still free to bank a
 // surplus on Bits or Concrete, whose only real input is abundant "Worthless Rocks". Works on both
 // plan shapes: project rows carry `entries`, items/credits rows carry a single `job`.
-function idleLinesNote(plan){
+function idleLinesNote(plan,minedUsage){
   const idle=(plan||[]).filter(p=>p.entries?!p.entries.length:(p.job&&p.job.kind==="idle"));
   if(!idle.length)return "";
   const s=idle.length>1, which=idle.map(p=>"#"+p.line).join(", ");
-  return `<div class="notice info" style="font-size:11.5px"><b>${s?"Lines "+which+" are":"Line "+which+" is"} idle.</b> The plan is capped by a bottleneck elsewhere — a material input, or your Gel/vespium budget — so spare capacity here wouldn't finish anything sooner. If you like, run ${s?"them":"it"} on <b>Bits</b> or <b>Concrete</b> to bank a surplus: those cost only abundant <b>Worthless Rocks</b>, so it's effectively free.</div>`;
+  const mined=[...new Set((minedUsage||[]).filter(use=>isMinedResource(use.resource)).map(use=>use.item+" / "+use.resource))];
+  const bottleneck=mined.length?`a material input or the <b>${mined.join("; ")}</b> mined-income budget`:`a material input`;
+  return `<div class="notice info" style="font-size:11.5px"><b>${s?"Lines "+which+" are":"Line "+which+" is"} idle.</b> The plan is capped by ${bottleneck}, so spare capacity here wouldn't finish anything sooner. If you like, run ${s?"them":"it"} on <b>Bits</b> or <b>Concrete</b> to bank a surplus: those cost only abundant <b>Worthless Rocks</b>, so it's effectively free.</div>`;
 }
 function lineAssignTableHtml(plan){
   let h=`<table><thead><tr><th>Line</th><th>Cap</th><th>Job</th><th>Lvl</th>
       <th class="num">Time share</th><th class="num">Output /hr</th><th>Consumes /hr</th></tr></thead><tbody>`;
   plan.forEach(p=>{
-    if(!p.entries||!p.entries.length){h+=`<tr><td class="mono">#${p.line}</td><td class="mono">${p.max}×</td><td><span class="pill idle">idle</span></td><td></td><td class="num"></td><td class="num"></td><td></td></tr>`;return;}
+    if(!p.entries||!p.entries.length){h+=`<tr><td class="mono">#${p.line}</td><td class="mono">${compressionLabel(p.max)}</td><td><span class="pill idle">idle</span></td><td></td><td class="num"></td><td class="num"></td><td></td></tr>`;return;}
     p.entries.forEach((e,ei)=>{
-      const isGel=e.item===GEL, reserved=p.reserved||isGel, isRaw=RAWS.includes(e.item);
-      const pill=reserved?'<span class="pill" style="background:rgba(63,182,160,.14);color:var(--teal);border:1px solid var(--teal-d)">gel</span>':isRaw?'<span class="pill prod">produce</span>':'<span class="pill craft">craft</span>';
-      // Gel is forged from mined ore against the vespium budget (shown in the Gel note), not from a craftable input.
-      const cons=reserved?'<span style="color:var(--ink3)">mined ore (free)</span>':(e.cons.length?e.cons.map(c=>disp(c.hr)+" "+c.item).join(", "):'<span style="color:var(--ink3)">—</span>');
-      h+=`<tr${reserved?' style="background:rgba(63,182,160,.05)"':''}>
-        <td class="mono">${ei===0?"#"+p.line:""}</td><td class="mono">${ei===0?p.max+"×":""}</td>
-        <td>${pill} ${e.item}</td><td class="mono">${e.lvl}×</td>
+      const mined=MINED_CRAFTS[e.item],isRaw=RAWS.includes(e.item);
+      const pill=mined?'<span class="pill" style="background:rgba(63,182,160,.14);color:var(--teal);border:1px solid var(--teal-d)">mined craft</span>':isRaw?'<span class="pill prod">produce</span>':'<span class="pill craft">craft</span>';
+      const ct=craftTime(e.item,e.lvl),craftsHr=ct>0?(effSpeed(p.sp,ct)/ct)*(e.frac||0)*3600:0;
+      const consParts=e.cons.map(c=>disp(c.hr)+" "+c.item+(isMinedResource(c.item)?" (mined income)":""));
+      consParts.push(...informationalMinedParts(e.item,e.lvl,craftsHr));
+      const cons=consParts.length?consParts.join(", "):'<span style="color:var(--ink3)">—</span>';
+      h+=`<tr${mined?' style="background:rgba(63,182,160,.05)"':''}>
+        <td class="mono">${ei===0?"#"+p.line:""}</td><td class="mono">${ei===0?compressionLabel(p.max):""}</td>
+        <td>${pill} ${e.item}</td><td class="mono">${compressionLabel(e.lvl)}</td>
         <td class="num mono" style="color:var(--ink2)">${fmt(e.frac*100,0)}%</td>
         <td class="num">${disp(e.outHr)}</td>
         <td style="color:var(--ink2);font-size:11.5px">${cons}</td></tr>`;
@@ -153,10 +134,9 @@ function projectForgieNote(res){
   const parts=made.map(it=>`<b>${disp(num(S.forgie[it])||0)}</b>/hr ${it}`).join(", ");
   return `<div class="notice info" style="font-size:11.5px"><b>Lil' Forgie</b> is passively supplying ${parts} — already credited toward these projects, so it's crafting you don't have to do.</div>`;
 }
-// Which ORDER the user asked for, as opposed to the shape this particular solve came out as.
-// res.sequenced/waved/single describe the structure — with only one project left there is nothing to
-// sequence, so `sequenced` goes false, and every phase-shaped readout downstream is right to follow
-// it. The header is different: it reports what the Shopping-list toggles say, and "all projects
+// How the user's Shopping-list toggles say the list should be ordered — which is NOT always the shape
+// this particular solve took. With one project left there is nothing to sequence, so res.sequenced
+// goes false (correct for every phase-shaped readout), but the header describes the SETTING and "all
 // together" is simply untrue when the toggle reads one-at-a-time. optimizeProjectTop carries the raw
 // settings through as orderSeqSetting/orderGateSetting; older cached results without them fall back
 // to the structural flags, so a stale repaint still words itself sensibly.
@@ -172,8 +152,27 @@ function projOrderHeader(res){
     case "seq":return 'Order: <b style="color:var(--ink2)">one project at a time</b> — unlocks first, then your order numbers, then cheapest. Change in Shopping list.';
     case "single":return 'Order: <b style="color:var(--ink2)">all projects in one phase</b> — unlock ordering off. Change in Shopping list.';
     case "waves":return 'Order: <b style="color:var(--ink2)">all together, in unlock waves</b> — material unlocks first, then the rest. Change in Shopping list.';
-    default:return 'Order: <b style="color:var(--ink2)">all projects together</b> (fastest total). Change in Shopping list.';
+    // "(fastest total)" describes the makespan LP. In "set & forget" the lines are deliberately not
+    // allowed to chase the fastest total, so the caption would be advertising something the plan
+    // below isn't doing — name the line mode instead.
+    default:return 'Order: <b style="color:var(--ink2)">all projects together</b> '+(S.projLineMode==="static"?"(set &amp; forget lines)":"(fastest total)")+'. Change in Shopping list.';
   }
+}
+// How each line is used across a phase (S.projLineMode). "Fastest" is the makespan LP, where a line
+// may split its time between jobs — the quickest finish, but you have to come back and switch it
+// mid-run. "Set & forget" pins one job per line for the whole phase, picked to bring the SLOWEST
+// item in as early as it can; it is usually slower overall and there's nothing to babysit. Reuses
+// the header's .modesw pill styling — same aria-pressed contract as the planning-mode switch;
+// clicks are handled by the delegated #results handler in events.js.
+function projLineModeHtml(){
+  const stat=S.projLineMode==="static";
+  return `<div class="line-mode">
+    <span class="line-mode-l">Line plan</span>
+    <div class="modesw" aria-label="Project line plan">
+      <button type="button" data-linemode="split" class="${stat?"":"on"}" aria-pressed="${stat?"false":"true"}" title="Lines may split their time between jobs to finish the phase as fast as possible — you come back and switch them part-way through.">Fastest (lines switch jobs)</button>
+      <button type="button" data-linemode="static" class="${stat?"on":""}" aria-pressed="${stat?"true":"false"}" title="Each line runs a single job the whole phase — nothing to switch mid-run, and usually slower overall.">Set &amp; forget (one job per line)</button>
+    </div>
+  </div>`;
 }
 // "Set & forget" solves a world with no stock drawdown at all (staticSchedule's documented
 // limitation), so a player sitting on a pile of Ingots still gets lines assigned to craft Ingots from
@@ -195,13 +194,16 @@ function staticIgnoresStockNote(res){
       if(((av&&av[e.item])||0)>1e-9&&wasted.indexOf(e.item)<0)wasted.push(e.item);}));
   });
   if(!wasted.length)return "";
-  return `<div class="notice info" style="font-size:11.5px"><b>Set &amp; forget crafts everything fresh.</b> You're holding <b>${wasted.join(", ")}</b>, but this plan won't draw your existing stock of ${wasted.length>1?"them":"it"} down — every line runs a single job start to finish. Switch to <b>Fastest</b> above to spend that stock instead.</div>`;
+  return `<div class="notice info" style="font-size:11.5px"><b>Set &amp; forget crafts everything fresh.</b> You're holding <b>${htmlText(wasted.join(", "))}</b>, but this plan won't draw your existing stock of ${wasted.length>1?"them":"it"} down — every line runs a single job start to finish. Switch to <b>Fastest</b> above to spend that stock instead.</div>`;
 }
 function renderProjectResults(res,el,stat){
   _lastProjectRes=res;
   // Seed the plan-start anchor once, the first time a real plan exists (issue #87 item 1) — moved here
   // from the old modal's open handler now that the step plan is always on screen. Display anchor only.
-  if(S.planStart==null&&res&&!res.empty&&res.phases&&res.phases.length){S.planStart=Date.now();save();}
+  if(S.planStart==null&&res&&!res.empty&&res.phases&&res.phases.length){mutateState(st=>{st.planStart=Date.now();});save();}
+  // The progress tracker reads this cached result instead of solving (see renderProgress), so a fresh
+  // solve has to tell it — otherwise one chip click leaves it reading "recalculating…" indefinitely.
+  if(typeof refreshProgressIfOpen==="function")refreshProgressIfOpen();
   if(res.empty){
     // Distinguish "everything's done" from "nothing configured" (issue #87 item 2). When active
     // projects exist but are fully checked off, keep the Track-progress opener so the user can still
@@ -214,10 +216,10 @@ function renderProjectResults(res,el,stat){
           <button class="btn primary" id="btnProgress">Track progress</button>
         </div></div>
         <div class="notice info"><b>All projects complete 🎉</b> Nothing left to craft. Open <b>Track progress</b> to review or reopen a level, or add a new project in the <b>Shopping list</b>.</div>`;
-      stat.textContent="";return;
+      stat.textContent="Plan updated. All selected projects are complete.";return;
     }
     el.innerHTML=`<div class="notice info">No project demand yet. Open <b>Shopping list</b>, add a project with item costs, tick it <b>on</b>, then come back. Enter your current <b>inventory</b> there too — it's subtracted from what you need to craft.</div>`;
-    stat.textContent="";return;
+    stat.textContent="Plan updated. No project demand selected.";return;
   }
   let html="";
   // Header: ordering note + Track-progress opener. The step plan below is the main event, so there's
@@ -235,9 +237,9 @@ function renderProjectResults(res,el,stat){
   html+=projectForgieNote(res);
   html+=staticIgnoresStockNote(res);
   if(res.waved)html+=`<div class="notice info" style="font-size:11.5px"><b>Unlock-aware order.</b> Some projects unlock materials others need (Frames, Gel, Wire), so this is split into <b>${res.phases.length} waves</b> — finish each wave before starting the next. Everything within a wave is crafted together.</div>`;
-  if(res.unsat&&res.unsat.length){
-    const gelInc=Math.max(0,num(S.gelVesp)||0)>0;
-    html+=`<div class="notice warn"><b>Needs Gel:</b> ${res.unsat.join(", ")} require Gel, which the planner forges from your <b>vespium income</b>. ${gelInc?"Your current income is too low to forge any — raise <b>vespium / minute income</b> in the Gel panel":"Enter your <b>vespium / minute income</b> in the Gel panel"} to include them — they're excluded from the time below for now.</div>`;
+  if(res.blockedMined&&Object.keys(res.blockedMined).length){
+    const blocked=Object.entries(res.blockedMined).map(([item,resources])=>`<b>${item}</b> needs ${resources.map(r=>`<b>${r}</b>`).join(" and ")}`).join("; ");
+    html+=`<div class="notice warn"><b>Missing mined income:</b> ${blocked}. Enter those incomes in <b>Mined resources</b> to include the blocked items; they remain excluded from the plan time below.</div>`;
   }
   if(res.infeasItems&&res.infeasItems.length){
     // Set & forget can't time-share a line, so it needs at least one line per DISTINCT job in the
@@ -250,13 +252,14 @@ function renderProjectResults(res,el,stat){
     html+=`<div class="notice warn"><b>Can't sustainably produce:</b> ${res.infeasItems.join(", ")}. Raise a line's max compression, add a line, or check recipe costs — the time below excludes these.${staticHint}</div>`;
   }
   if(res.atRiskItems&&res.atRiskItems.length)html+=`<div class="notice warn"><b>Relies entirely on stock:</b> ${res.atRiskItems.join(", ")}. No line is crafting ${res.atRiskItems.length>1?"these":"this"} — the plan is spending down your current inventory to cover them. Once it runs out you'll need dedicated crafters.</div>`;
+  if(res.partial)html+=`<div class="notice warn"><b>Partial plan only.</b> The blocked items remain excluded, so the ticked projects are <b>not fully finishable</b> with the current mined incomes. The time shown is for currently plannable work only.</div>`;
   // Summary metrics. The "how" caption reads off the user's order SETTING (see projOrderMode), not
   // this solve's shape — same reason as the header above.
   const om=projOrderMode(res);
   html+=`<div class="metrics">
-    <div class="metric"><div class="l">Total time</div><div class="v">${fmtDuration(res.eta)}</div><div class="u">${om==="seq"?"to finish every project":"to finish all ticked projects"}</div></div>
+    <div class="metric"><div class="l">${res.partial?"Partial plan time":res.feasible?"Total time":"Plan time"}</div><div class="v">${fmtDuration(res.eta)}</div><div class="u">${res.partial?"currently plannable work only":res.feasible?(om==="seq"?"to finish every project":"to finish all ticked projects"):"blocked — no finish time available"}</div></div>
     <div class="metric"><div class="l">Projects</div><div class="v">${res.perProject.length}</div><div class="u">${om==="seq"?"one at a time":om==="waves"?res.phases.length+" unlock waves":om==="single"?"all in one phase":"scheduled together"}</div></div>
-    ${!res.sequenced&&!res.waved&&res.bottleneck?`<div class="metric"><div class="l">Bottleneck</div><div class="v" style="font-size:17px">${res.bottleneck}</div><div class="u">sets the finish time</div></div>`:""}
+    ${!res.sequenced&&!res.waved&&res.bottleneck?`<div class="metric"><div class="l">Bottleneck</div><div class="v" style="font-size:17px">${res.bottleneck}</div><div class="u">sets the ${res.partial?"partial plan":"finish"} time</div></div>`:""}
   </div>`;
   // Quick project controls (on/off, level range, mark done) — collapsed so the plan stays the hero.
   // Same fields as Shopping list / Track progress, kept in sync; wired via delegated #results handlers.
@@ -268,17 +271,17 @@ function renderProjectResults(res,el,stat){
   let bd="";
   if(res.sequenced||res.waved){
     bd+=`<div class="subhead" style="margin-top:0">${res.waved?"Build order — waves, each crafted together":"Completion order — done one project at a time"}</div>
-      <table><thead><tr><th>#</th><th>${res.waved?"Wave":"Project"}</th><th>Needs</th><th class="num">Phase</th><th class="num">Done by</th></tr></thead><tbody>`;
+      <table><thead><tr><th>#</th><th>${res.waved?"Wave":"Project"}</th><th>Needs</th><th class="num">${res.partial?"Plan time":"Phase"}</th><th class="num">${res.partial?"Plannable by":"Done by"}</th></tr></thead><tbody>`;
     res.phases.forEach((ph,i)=>{
       const sub=ph.demandSub||{};
       const items=ALLITEMS.filter(it=>(sub[it]||0)>0);
       const needs=items.slice(0,5).map(it=>disp(sub[it])+" "+it).join(", ")+(items.length>5?" …":"");
       const badge=(ph.prio!=null)?` <span class="pill craft" style="font-size:9px">#${ph.prio}</span>`:"";
       const warn=!ph.feasible?' <span style="color:var(--danger);font-size:10.5px">(blocked — see notes)</span>':"";
-      const nm=escapeAttr(ph.members&&ph.members.length>1?ph.members.join(" + "):ph.name);
+      const nm=htmlText(ph.members&&ph.members.length>1?ph.members.join(" + "):ph.name);
       bd+=`<tr><td class="mono">${i+1}</td><td>${nm}${badge}${warn}</td>
         <td style="color:var(--ink2);font-size:11.5px">${needs||"—"}</td>
-        <td class="num mono">${fmtDuration(ph.eta)}</td><td class="num mono" style="color:var(--amber)">${fmtDuration(ph.doneAt)}</td></tr>`;
+        <td class="num mono">${ph.eta>0?fmtDuration(ph.eta):"—"}</td><td class="num mono" style="color:${ph.feasible?'var(--amber)':'var(--danger)'}">${ph.feasible?fmtDuration(ph.doneAt):ph.partial?fmtDuration(ph.doneAt)+" partial":"blocked"}</td></tr>`;
     });
     bd+=`</tbody></table>`;
   } else {
@@ -286,10 +289,11 @@ function renderProjectResults(res,el,stat){
       <table><thead><tr><th>Item</th><th class="num">Have</th><th class="num">Net needed</th><th class="num">Made /hr</th><th class="num">Done in</th></tr></thead><tbody>`;
     res.demandItems.forEach(it=>{
       const inv=num(S.inventory&&S.inventory[it])||0;
-      const isUnsat=res.unsat&&res.unsat.indexOf(it)>=0;
+      const blockers=res.blockedMined&&res.blockedMined[it],isUnsat=!!(blockers&&blockers.length);
       const r=res.rate[it]||0,done=r>1e-12?res.net[it]/r:Infinity;
-      const rateCell=isUnsat?'<span style="color:var(--ink3)">needs Gel</span>':(r>1e-9?disp(r):'<span style="color:var(--danger)">0</span>');
-      const doneCell=isUnsat?'<span style="color:var(--ink3)">needs Gel</span>':(isFinite(done)?fmtDuration(done):"—");
+      const blockedText=blockers?"needs "+blockers.join(" + "):"";
+      const rateCell=isUnsat?`<span style="color:var(--ink3)">${blockedText}</span>`:(r>1e-9?disp(r):'<span style="color:var(--danger)">0</span>');
+      const doneCell=isUnsat?`<span style="color:var(--ink3)">${blockedText}</span>`:(isFinite(done)?fmtDuration(done):"—");
       bd+=`<tr><td>${it}</td><td class="num mono" style="color:var(--ink2)">${inv>0?disp(inv):"—"}</td>
         <td class="num">${disp(res.net[it])}</td><td class="num">${rateCell}</td>
         <td class="num mono" style="color:${isUnsat||!isFinite(done)?'var(--ink3)':'var(--ink2)'}">${doneCell}</td></tr>`;
@@ -300,14 +304,15 @@ function renderProjectResults(res,el,stat){
     res.perProject.forEach(p=>{
       const items=ALLITEMS.filter(it=>(p.sub[it]||0)>0);
       let pdone=0;items.forEach(it=>{const r=res.rate[it]||0;if(r>1e-12){const d=(res.net[it]||0)/r;if(d>pdone)pdone=d;}});
+      const blocked=items.some(it=>res.blockedMined&&res.blockedMined[it]);
       const needs=items.slice(0,6).map(it=>disp(p.sub[it])+" "+it).join(", ")+(items.length>6?" …":"");
-      bd+=`<tr><td>${escapeAttr(p.name||"Project")}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
+      bd+=`<tr><td>${htmlText(p.name||"Project")}</td><td class="mono" style="color:var(--ink2)">${p.from}–${p.to} / ${p.levels}</td>
         <td style="color:var(--ink2);font-size:11.5px">${needs||"—"}</td>
-        <td class="num mono">${items.length?fmtDuration(pdone):"—"}</td></tr>`;
+        <td class="num mono">${blocked?'<span style="color:var(--danger)">not fully finishable</span>':items.length?fmtDuration(pdone):"—"}</td></tr>`;
     });
     bd+=`</tbody></table>`;
     bd+=`<div class="subhead">Line assignment — % is the share of this line's time on that job</div>${lineAssignTableHtml(res.plan)}`;
-    bd+=idleLinesNote(res.plan);
+    bd+=idleLinesNote(res.plan,resultMinedUsage(res));
     if(res.balance&&res.balance.length){
       // Break out Lil' Forgie's passive supply into its own column (issue #77), mirroring the
       // items/credits balance table — shown only when he's contributing something here.
@@ -328,54 +333,40 @@ function renderProjectResults(res,el,stat){
       bd+=`</tbody></table>`;
     }
   }
-  // res.gelReserved is derived from phases[0]'s plan alone, which is fine for the single-phase modes
-  // and a lie for the multi-phase ones: it goes silent when a LATER phase is the one forging Gel, and
-  // when phase 1 does forge some it presents that phase's line count as if it applied to the whole
-  // plan. Rather than aggregate figures that mean nothing together (lines are re-assigned every
-  // phase; the burn rates apply over different spans), each phase card in the step plan carries its
-  // own Gel note — so suppress the single top-level one whenever there are phases to disagree about.
-  const gelNote=(res.sequenced||res.waved)?"":gelReservedNote(res.gelReserved);
-  if(gelNote)bd+=gelNote;
+  // The top-level mined-usage note is derived from phase 1 alone (optimizeProjectTop's `main`), so in
+  // a sequenced or waved plan it goes silent whenever a LATER phase forges the mined craft — and when
+  // phase 1 does forge it, it reports that one phase's burn as though it were the whole plan. The
+  // step plan carries a per-phase note built from each phase's own minedUsage, which is the honest
+  // version, so suppress the misleading top-level copy in those shapes.
+  const minedNote=(res.sequenced||res.waved)?"":minedUsageNote(resultMinedUsage(res));
+  if(minedNote)bd+=minedNote;
   html+=`<details class="cat-panel breakdown-panel" ${_breakdownOpen?"open":""}><summary data-paneltoggle="breakdown"><span class="cat-sum-lbl">Full breakdown — demand, line assignment, resource balance</span><span class="cat-sum-meta">the numbers</span></summary><div class="panel-pad">${bd}</div></details>`;
   el.innerHTML=html;
-  stat.textContent="solved in "+(res.ms||0).toFixed(1)+" ms";
-  // The progress tracker shows a "time remaining" built from this same result, and it no longer
-  // solves for itself (it would block the main thread and duplicate this very solve). If it's open,
-  // it's showing "recalculating…" right now — repaint it with the answer that just landed. Safe from
-  // recursion precisely because renderProgress only reads the cache _lastProjectRes was set from.
-  const pm=document.getElementById("progModal");
-  if(pm&&!pm.hidden&&typeof renderProgress==="function")renderProgress();
+  stat.textContent="Plan updated. Solved in "+(res.ms||0).toFixed(1)+" ms";
 }
 
 
 function renderResults(){
   if(typeof clearStaleUI==="function")clearStaleUI();   // results are about to reflect current inputs
+  if(typeof setPricePoke==="function")setPricePoke(false); // Credits owns this nudge; clear it before every synchronous mode path.
   const el=document.getElementById("results");
   const stat=document.getElementById("solveStat");
-  if(S.mode==="manual"){
-    // Manual paints synchronously and returns — but a solve started by the PREVIOUS render is very
-    // likely still in flight (that's the whole point of the worker), and when it lands its callback
-    // innerHTML-overwrites #results with an optimizer plan, wiping the Manual panel the user is
-    // looking at. Bumping the request id is what makes the worker's late message get dropped on its
-    // reqId check; clearing the callback covers the synchronous fallback; and the spinner that solve
-    // put up has to come down with it, or Manual renders behind a permanent overlay.
-    _solveReq++;_solvePending=null;hideSolveSpinner();
-    // Also terminate the worker itself: the reqId bump makes its answer unpaintable, but the solve
-    // keeps burning a core for up to the full budget, and a crash in that zombie would set
-    // _workerBroken and silently demote every future solve to the main thread.
-    if(_solveWorker){try{_solveWorker.terminate();}catch(e){}_solveWorker=null;}
-    renderManual(el,stat);return;
-  }
+  if(S.mode==="manual"){solveService.cancel("Manual mode renders synchronously");renderManual(el,stat);return;}
   // Off the main thread: a long solve (the user's max-solve-time budget) shows a spinner instead
-  // of freezing. solveAsync ignores superseded solves, so only the latest request paints.
-  solveAsync(res=>{if(res)renderSolveResult(res,el,stat);});
+  // of freezing. The service owns cancellation and only delivers the accepted mode/revision.
+  const snapshot=JSON.parse(JSON.stringify(S));
+  const budget=Math.max(200,Math.min(60000,num(snapshot.solveBudget)||2000));
+  solveService.request({mode:snapshot.mode,stateRevision,budget,stateSnapshot:snapshot},(res,error)=>{
+    if(error){solveError(error);return;}
+    if(res)renderSolveResult(res,el,stat);
+  });
 }
 function renderSolveResult(res,el,stat){
   if(res.mode==="project"){renderProjectResults(res,el,stat);return;}
   _lastItemsCreditsRes=res;
   // nudge toward Sell prices when credits mode is selected but no prices exist yet
   if(typeof setPricePoke==="function")setPricePoke(res.mode==="credits"&&![...RAWS,...PRODUCTS].some(it=>(num(S.sellPrice[it])||0)>0));
-  if(res.empty){el.innerHTML=`<div class="notice info">Select one or more outputs on the left to optimize — or switch to <b>Max credits/hr</b> mode to auto-search the most profitable mix.</div>`;stat.textContent="";return;}
+  if(res.empty){el.innerHTML=`<div class="notice info">Select one or more outputs on the left to optimize — or switch to <b>Max credits/hr</b> mode to auto-search the most profitable mix.</div>`;stat.textContent="Plan updated. No outputs selected.";return;}
   let html="";
   if(res.mode==="credits"){
     html+=`<div class="notice info"><b>Credits mode.</b> Ignores the output checkboxes &amp; priorities. For each item with a <b>Sell price</b>, it works out the most your lines can produce per hour if the whole factory is dedicated to it, then picks the single highest-earning item.</div>`;
@@ -433,24 +424,22 @@ function renderSolveResult(res,el,stat){
     const sp=(j.ct>0&&rawSp>j.ct)?j.ct:rawSp;
     let pill,job,lvl="",outv="",cons="",ct="";
     if(j.kind==="idle"){pill='<span class="pill idle">idle</span>';job="";}
-    else if(j.kind==="produce"){pill='<span class="pill prod">produce</span>';job=j.res;lvl=j.lvl+"×";
+    else if(j.kind==="produce"){pill='<span class="pill prod">produce</span>';job=j.res;lvl=compressionLabel(j.lvl);
       outv=disp(j.prod[0][1]*sp*dp*3600);ct=fmt(craftTime(j.res,j.lvl)/sp,2);}
-    else{pill='<span class="pill craft">craft</span>';job=j.res;lvl=j.lvl+"×";
+    else{pill='<span class="pill craft">craft</span>';job=j.res;lvl=compressionLabel(j.lvl);
       outv=disp(j.prod[0][1]*sp*dp*3600);ct=fmt(craftTime(j.res,j.lvl)/sp,2);
-      if(p.reserved){   // full-time Gel line: show its output + actual ore burn
-        outv=disp(p.gelHr||0);
-        const craftsHr=j.lvl>0?(p.gelHr||0)/(j.lvl*dp):0,oc=gelOreCost(j.lvl);
-        cons=`${disp(oc.rocks*craftsHr)} rocks, ${disp(p.vespHr||0)} vespium <span style="color:var(--ink3)">(free ore)</span>`;
-      }else cons=j.cons.map(c=>disp(c[1]*sp*3600)+" "+invName(res.resIndex,c[0])).join(", ");}
-    const resv=p.reserved?' <span class="pill" style="background:rgba(63,182,160,.14);color:var(--teal);border:1px solid var(--teal-d)">reserved</span>':"";
+      const consParts=j.cons.map(c=>{const resource=invName(res.resIndex,c[0]);return disp(c[1]*sp*3600)+" "+resource+(isMinedResource(resource)?" (mined income)":"");});
+      consParts.push(...informationalMinedParts(j.res,j.lvl,j.ct>0?(sp/j.ct)*3600:0));
+      cons=consParts.join(", ");}
+    const mined=MINED_CRAFTS[j.res],resv=mined?' <span class="pill" style="background:rgba(63,182,160,.14);color:var(--teal);border:1px solid var(--teal-d)">mined craft</span>':"";
     const tags=`${p.spx?` <span style="color:var(--ink3);font-size:10.5px">×${fmt(p.spx,2)} spd</span>`:""}${p.dup>0?` <span style="color:var(--ink3);font-size:10.5px">+${fmt(p.dup,2)}% dup</span>`:""}`;
-    html+=`<tr${p.reserved?' style="background:rgba(63,182,160,.05)"':''}><td class="mono">#${p.line}</td><td class="mono">${p.max}×${tags}</td>
+    html+=`<tr${mined?' style="background:rgba(63,182,160,.05)"':''}><td class="mono">#${p.line}</td><td class="mono">${compressionLabel(p.max)}${tags}</td>
       <td>${pill} ${job}${resv}</td><td class="mono">${lvl}</td>
       <td class="num mono" style="color:var(--ink2)">${ct}</td>
       <td class="num">${outv}</td><td style="color:var(--ink2);font-size:11.5px">${cons}</td></tr>`;
   });
   html+=`</tbody></table>`;
-  html+=idleLinesNote(res.plan);
+  html+=idleLinesNote(res.plan,resultMinedUsage(res));
   // balance table — Frames' & Wire's pre-produced Bits ride along as a display-only row (never in the solver)
   const ppBits=preprodBitsHr(res.plan);
   if(res.balance&&res.balance.length){
@@ -492,11 +481,13 @@ function renderSolveResult(res,el,stat){
       (net>1e-6?`pre-produce about <b style="color:var(--amber)">${disp(net)}</b> Bits/hr to keep up.`
               :`Forgie already covers it — a <b style="color:var(--teal)">${disp(-net)}</b>/hr surplus.`)+`</div>`;
   }
-  if(res.gelReserved&&res.gelReserved.lines>0)html+=gelReservedNote(res.gelReserved);
-  else if((Math.max(0,num(S.gelVesp)||0)*60)>0)
-    html+=`<div class="notice info" style="font-size:11.5px">Vespium income set, but the planner makes more of your target by putting <b>0</b> lines on Gel here.</div>`;
+  const minedUses=resultMinedUsage(res);
+  if(minedUses.length)html+=minedUsageNote(minedUses);
+  MINED_RESOURCES.forEach(resource=>{if(minedBudgetHr(resource)<=0||minedUses.some(use=>use.resource===resource))return;
+    const crafts=Object.keys(MINED_CRAFTS).filter(item=>MINED_CRAFTS[item].resource===resource).join(" / ");
+    html+=`<div class="notice info" style="font-size:11.5px">${resource} income is set, but this plan puts <b>0</b> lines on <b>${crafts}</b>, so it uses none of that mined income.</div>`;
+  });
   el.innerHTML=html;
-  stat.textContent="solved in "+res.ms.toFixed(1)+" ms";
+  stat.textContent="Plan updated. Solved in "+res.ms.toFixed(1)+" ms";
 }
 function invName(resIndex,idx){for(const k in resIndex)if(resIndex[k]===idx)return k;return "";}
-

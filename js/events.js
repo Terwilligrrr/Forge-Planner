@@ -26,119 +26,171 @@ document.getElementById("btnResim").addEventListener("click",resimulate);
 
 document.getElementById("lines").addEventListener("change",e=>{
   const li=e.target.dataset.line;
-  if(li!==undefined){S.lines[+li].max=+e.target.value;markStale();}
+  if(li!==undefined){mutateState(st=>{st.lines[+li].max=+e.target.value;});markStale();}
 });
 document.getElementById("lines").addEventListener("input",e=>{
   const si=e.target.dataset.spx, ti=e.target.dataset.turbo;
-  if(si!==undefined){S.lines[+si].spx=num(e.target.value)||1;refreshLineNotes();markStale();}
-  if(ti!==undefined){S.lines[+ti].turbo=Math.max(0,num(e.target.value)||0);refreshLineNotes();markStale();}
+  if(si!==undefined){mutateState(st=>{st.lines[+si].spx=num(e.target.value)||1;});refreshLineNotes();markStale();}
+  if(ti!==undefined){mutateState(st=>{st.lines[+ti].turbo=Math.max(0,num(e.target.value)||0);});refreshLineNotes();markStale();}
 });
 document.getElementById("lines").addEventListener("keydown",e=>{
   if(e.key==="Enter"){e.preventDefault();resimulate();}
 });
 document.getElementById("lines").addEventListener("click",e=>{
   const d=e.target.dataset.del;
-  if(d!==undefined){if(S.lines.length>1){S.lines.splice(+d,1);S.manual.splice(+d,1);syncManual(S);renderLines();markStale();}}
+  if(d!==undefined&&S.lines.length>1){mutateState(st=>{st.lines.splice(+d,1);st.manual.splice(+d,1);syncManual(st);});renderLines();markStale();}
 });
 document.getElementById("btnAddLine").addEventListener("click",()=>{
-  S.lines.push({max:512,spx:1,turbo:0});syncManual(S);renderLines();markStale();
+  mutateState(st=>{st.lines.push({max:512,spx:1,turbo:0});syncManual(st);});renderLines();markStale();
 });
 
 document.getElementById("margin").addEventListener("input",e=>{
-  S.margin=num(e.target.value)||0;
+  mutateState(st=>{st.margin=num(e.target.value)||0;});
   document.getElementById("marginv").textContent=fmt(S.margin,1)+"%";
   scheduleSolve();
 });
 
 document.getElementById("maxTurbo").addEventListener("input",e=>{
-  S.maxTurbo=Math.max(0,num(e.target.value)||0);
+  mutateState(st=>{st.maxTurbo=Math.max(0,num(e.target.value)||0);});
   refreshLineNotes();markStale();
 });
 document.getElementById("dupe").addEventListener("input",e=>{
-  S.dupe=Math.max(0,num(e.target.value)||0);
+  mutateState(st=>{st.dupe=Math.max(0,num(e.target.value)||0);});
   markStale();
 });
 
 document.getElementById("targets").addEventListener("change",e=>{
   const tg=e.target.dataset.tg;
-  if(tg){S.targets[tg].on=e.target.checked;renderTargets();scheduleSolve();}
+  if(tg){mutateState(st=>{st.targets[tg].on=e.target.checked;});renderTargets();scheduleSolve();}
 });
 document.getElementById("targets").addEventListener("input",e=>{
   const w=e.target.dataset.w;
-  if(w){S.targets[w].w=+e.target.value;e.target.parentElement.querySelector(".pv").textContent=e.target.value;scheduleSolve();}
+  if(w){mutateState(st=>{st.targets[w].w=+e.target.value;});e.target.parentElement.querySelector(".pv").textContent=e.target.value;scheduleSolve();}
 });
 
 document.getElementById("recipes").addEventListener("input",e=>{
   const d=e.target.dataset;if(!d.res)return;
   const v=num(e.target.value);
-  if(d.fld==="baseT")S.baseTime[d.res]=(v==null||v<=0)?1:v;
-  else if(d.fld==="cost")S.prodCost[d.res][d.in][+d.lv]=v;
+  mutateState(st=>{
+    if(d.fld==="baseT")st.baseTime[d.res]=(v==null||v<=0)?1:v;
+    else if(d.fld==="cost")st.prodCost[d.res][d.in][+d.lv]=v;
+  });
   scheduleSolve();
 });
 
 /* export / import / reset */
+const stateRecovery=document.getElementById("stateRecovery");
+const stateRecoveryReason=document.getElementById("stateRecoveryReason");
+const stateRecoveryDownload=document.getElementById("stateRecoveryDownload");
+let _recoveryDownload=null;
+function showStateRecovery(raw,reason,file){
+  if(typeof raw==="string")quarantineRejectedState(raw,reason);
+  _recoveryDownload=file||((typeof raw==="string")?new Blob([raw],{type:"application/json"}):null);
+  if(stateRecoveryDownload)stateRecoveryDownload.disabled=!_recoveryDownload;
+  if(stateRecoveryReason)stateRecoveryReason.textContent=String(reason||"The planner started with safe defaults. Your rejected save was kept unchanged.");
+  if(stateRecovery){stateRecovery.hidden=false;stateRecovery.focus();}
+}
+function dismissStateRecovery(restoreFocus=true){
+  if(stateRecovery)stateRecovery.hidden=true;
+  if(restoreFocus){const button=document.getElementById("btnImport");if(button)button.focus();}
+}
+stateRecoveryDownload.addEventListener("click",()=>{
+  if(!_recoveryDownload)return;
+  const url=URL.createObjectURL(_recoveryDownload),a=document.createElement("a");
+  a.href=url;a.download="forge-planner-rejected-save.json";a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),0);
+});
+document.getElementById("stateRecoveryImport").addEventListener("click",()=>document.getElementById("fileImport").click());
+document.getElementById("stateRecoveryDismiss").addEventListener("click",()=>dismissStateRecovery(true));
+
 document.getElementById("btnExport").addEventListener("click",()=>{
-  const blob=new Blob([JSON.stringify(S,null,2)],{type:"application/json"});
+  const result=validateAndMigrate(S);
+  if(!result.ok){showStateRecovery(null,"The current build contains a value that cannot be exported safely: "+result.errors.join("; "));return;}
+  const blob=new Blob([JSON.stringify(result.state,null,2)],{type:"application/json"});
   const a=document.createElement("a");a.href=URL.createObjectURL(blob);
   a.download="forge-build.json";a.click();URL.revokeObjectURL(a.href);
 });
 document.getElementById("btnImport").addEventListener("click",()=>document.getElementById("fileImport").click());
 document.getElementById("fileImport").addEventListener("change",e=>{
   const f=e.target.files[0];if(!f)return;
+  e.target.value="";
+  if(f.size>STATE_LIMITS.maxBytes){
+    showStateRecovery(null,"That import is too large to open safely. Your current build was not changed.",f);
+    return;
+  }
   const r=new FileReader();
-  r.onload=()=>{try{const d=JSON.parse(r.result);
-    if(d.lines&&d.prodCost&&d.targets){S=normalize(d);renderAll();save();}
-    else alert("That doesn't look like a Forge Planner build file.");
-  }catch(err){alert("Could not read that file.");}};
-  r.readAsText(f);e.target.value="";
+  r.onload=()=>{
+    const raw=String(r.result==null?"":r.result);let candidate;
+    try{candidate=JSON.parse(raw);}catch(error){showStateRecovery(raw,"Could not read that file because it is not valid JSON.",f);return;}
+    solveService.cancel("Import is replacing accepted state");
+    const result=applyImportedState(candidate,renderAll,()=>solveService.cancel("Import rollback is restoring accepted state"));
+    if(!result.ok){showStateRecovery(raw,result.errors.join("; "),f);return;}
+    dismissStateRecovery(false);flashSaved();
+  };
+  r.onerror=()=>showStateRecovery(null,"Could not read that file. Your current build was not changed.",f);
+  r.readAsText(f);
 });
 document.getElementById("btnReset").addEventListener("click",()=>{
   if(confirm("Reset everything to defaults? This clears your entered stats."))
-    {S=defaults();renderAll();save();}
+    {solveService.cancel("Reset is replacing accepted state");commitState(defaults());renderAll();save();dismissStateRecovery(false);}
 });
 
 /* ---------- mode switch ---------- */
 function renderModeSwitch(){
-  document.querySelectorAll("#modesw button").forEach(b=>b.classList.toggle("on",b.dataset.mode===(S.mode||"items")));
+  document.querySelectorAll("#modesw button").forEach(b=>{
+    const selected=b.dataset.mode===(S.mode||"items");
+    b.classList.toggle("on",selected);
+    b.setAttribute("aria-pressed",selected?"true":"false");
+  });
 }
 document.getElementById("modesw").addEventListener("click",e=>{
   const m=e.target.dataset.mode;if(!m||m===S.mode)return;
-  S.mode=m;renderModeSwitch();save();renderResults();
+  mutateState(st=>{st.mode=m;});renderModeSwitch();save();renderResults();
 });
 
 /* ---------- sell prices ---------- */
+function itemTypeTag(it){
+  const kind=KIND[it]==="raw"?["raw","raw"]:KIND[it]==="fin"?["fin","assembly"]:["pr","craft"];
+  return domElement("span","ty "+kind[0],kind[1]);
+}
+function renderItemValueRows(box,textMap,numberMap,dataName,placeholder,inputMode){
+  const nodes=[];
+  const addGroup=(label,items,first)=>{
+    nodes.push(domElement("div","price-grp"+(first?" first":""),label));
+    items.forEach(it=>{
+      const row=domElement("div","price-row");
+      const name=domElement("div","pnm");
+      name.append(itemTypeTag(it),document.createTextNode(it));
+      const value=numberMap[it];
+      const text=textMap[it]!=null?textMap[it]:(value!=null?formatGameNum(value,4):"");
+      const accessibleName=dataName==="price"?`${it} sell price per unit`
+        :dataName==="forgie"?`${it} Lil' Forgie production per hour`
+        :`${it} current inventory`;
+      row.append(name,domTextInput(dataName,it,text,{placeholder,inputMode,accessibleName}));
+      nodes.push(row);
+    });
+  };
+  addGroup("Finished & crafted",PRODUCTS,true);
+  addGroup("Raw materials",RAWS,false);
+  box.replaceChildren(...nodes);
+}
 function renderPrices(){
   const box=document.getElementById("priceRows");
-  const tag=it=>KIND[it]==="raw"?'<span class="ty raw">raw</span>':KIND[it]==="fin"?'<span class="ty fin">assembly</span>':'<span class="ty pr">craft</span>';
-  const rows=(items)=>items.map(it=>{
-    const v=S.sellPrice[it];
-    const txt=S.priceText[it]!=null?S.priceText[it]:(v!=null?formatGameNum(v,4):"");
-    return `<div class="price-row">
-      <div class="pnm">${tag(it)}${it}</div>
-      <input type="text" data-price="${it}" placeholder="—" value="${txt}">
-    </div>`;
-  }).join("");
-  box.innerHTML=rows(GAME_ORDER);
+  renderItemValueRows(box,S.priceText,S.sellPrice,"price","—","");
 }
-const priceModal=document.getElementById("priceModal");
-function openPrices(){renderPrices();priceModal.hidden=false;}
-function closePrices(){priceModal.hidden=true;}
-document.getElementById("btnPrices").addEventListener("click",openPrices);
-document.getElementById("priceClose").addEventListener("click",closePrices);
-document.getElementById("priceDone").addEventListener("click",closePrices);
-priceModal.addEventListener("click",e=>{if(e.target===priceModal)closePrices();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!priceModal.hidden)closePrices();});
+const priceDialog=dialogController.register({root:document.getElementById("priceModal"),panel:document.querySelector("#priceModal .modal"),opener:document.getElementById("btnPrices"),initialFocus:()=>document.querySelector("#priceRows input"),onOpen:renderPrices});
+function openPrices(invoker){priceDialog.open(invoker);}
+function closePrices(){priceDialog.close();}
 document.getElementById("priceClear").addEventListener("click",()=>{
   if(!confirm("Clear all sell prices?"))return;
-  [...RAWS,...PRODUCTS].forEach(it=>{S.sellPrice[it]=null;S.priceText[it]="";});
+  mutateState(st=>{[...RAWS,...PRODUCTS].forEach(it=>{st.sellPrice[it]=null;st.priceText[it]="";});});
   renderPrices();scheduleSolve();
 });
 document.getElementById("priceRows").addEventListener("input",e=>{
   const it=e.target.dataset.price;if(!it)return;
   const raw=e.target.value;
-  S.priceText[it]=raw;
   const v=parseGameNum(raw);
-  S.sellPrice[it]=v;
+  mutateState(st=>{st.priceText[it]=raw;st.sellPrice[it]=v;});
   const prev=document.querySelector(`[data-prev="${it}"]`);
   if(prev)prev.textContent=v!=null?"= "+fmt(v):(raw.trim()?"unrecognized":"");
   scheduleSolve();
@@ -147,87 +199,45 @@ document.getElementById("priceRows").addEventListener("input",e=>{
 /* ---------- Lil' Forgie supply modal ---------- */
 function renderForgie(){
   const box=document.getElementById("forgieRows");
-  const tag=it=>KIND[it]==="raw"?'<span class="ty raw">raw</span>':KIND[it]==="fin"?'<span class="ty fin">assembly</span>':'<span class="ty pr">craft</span>';
-  const rows=(items)=>items.map(it=>{
-    const v=S.forgie[it];
-    const txt=S.forgieText[it]!=null?S.forgieText[it]:(v!=null?formatGameNum(v,4):"");
-    return `<div class="price-row">
-      <div class="pnm">${tag(it)}${it}</div>
-      <input type="text" inputmode="decimal" data-forgie="${it}" placeholder="—" value="${txt}">
-    </div>`;
-  }).join("");
-  box.innerHTML=rows(GAME_ORDER);
+  renderItemValueRows(box,S.forgieText,S.forgie,"forgie","—","decimal");
 }
-const forgieModal=document.getElementById("forgieModal");
-function openForgie(){renderForgie();forgieModal.hidden=false;}
-function closeForgie(){forgieModal.hidden=true;}
-document.getElementById("btnForgie").addEventListener("click",openForgie);
-document.getElementById("forgieClose").addEventListener("click",closeForgie);
-document.getElementById("forgieDone").addEventListener("click",closeForgie);
-forgieModal.addEventListener("click",e=>{if(e.target===forgieModal)closeForgie();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!forgieModal.hidden)closeForgie();});
+const forgieDialog=dialogController.register({root:document.getElementById("forgieModal"),panel:document.querySelector("#forgieModal .modal"),opener:document.getElementById("btnForgie"),initialFocus:()=>document.querySelector("#forgieRows input"),onOpen:renderForgie});
+function openForgie(invoker){forgieDialog.open(invoker);}
+function closeForgie(){forgieDialog.close();}
 document.getElementById("forgieClear").addEventListener("click",()=>{
   if(!confirm("Clear all Lil' Forgie supply rates?"))return;
-  [...RAWS,...PRODUCTS].forEach(it=>{S.forgie[it]=null;S.forgieText[it]="";});
+  mutateState(st=>{[...RAWS,...PRODUCTS].forEach(it=>{st.forgie[it]=null;st.forgieText[it]="";});});
   renderForgie();scheduleSolve();
 });
 document.getElementById("forgieRows").addEventListener("input",e=>{
   const it=e.target.dataset.forgie;if(!it)return;
   const raw=e.target.value;
-  S.forgieText[it]=raw;
-  S.forgie[it]=parseGameNum(raw);
+  mutateState(st=>{st.forgieText[it]=raw;st.forgie[it]=parseGameNum(raw);});
   scheduleSolve();
 });
 
-/* ---------- Gel ore-cost reference modal ---------- */
-// Gel's mined-ore inputs are a read-only reference here (GEL_*_BASE / gelOreCost live in core.js).
-// Per-minute uses the fastest current line that reaches each compression level L.
-// Display-only ore burn for a running Gel line (not part of any balance/calculation):
-// crafts/sec = eff/ct, ore is per craft (dup doesn't change input cost).
-function gelOreConsumesHr(L,eff){
-  const ct=craftTime(GEL,L);if(!(ct>0)||!(eff>0))return "";
-  const {rocks,vesp}=gelOreCost(L),cps=eff/ct;
-  return `${disp(rocks*cps*3600)} rocks, ${disp(vesp*cps*3600)} vespium <span style="color:var(--ink3)">(free ore)</span>`;
-}
-function fastestGelSpeed(L){let best=null;S.lines.forEach(ln=>{if((ln.max||0)>=L){const sp=lineSpeed(ln);if(best==null||sp>best)best=sp;}});return best;}
-function renderGelCost(){
-  let h=`<table><thead><tr><th>Comp</th><th class="num">Rocks /craft</th><th class="num">Vespium /craft</th>
-    <th class="num">~s/craft</th><th class="num">Rocks /min</th><th class="num">Vespium /min</th></tr></thead><tbody>`;
-  LEVELS.forEach(L=>{
-    const {rocks,vesp}=gelOreCost(L), ct=craftTime(GEL,L), sp=fastestGelSpeed(L);
-    let sCraft="—",rMin="—",vMin="—";
-    if(sp!=null&&ct>0){const secs=ct/effSpeed(sp,ct),cpm=60/secs;sCraft=fmt(secs,2);rMin=disp(rocks*cpm);vMin=disp(vesp*cpm);}
-    h+=`<tr><td class="mono">${L}×</td><td class="num">${disp(rocks)}</td><td class="num">${disp(vesp)}</td>
-      <td class="num mono" style="color:var(--ink2)">${sCraft}</td><td class="num">${rMin}</td><td class="num">${vMin}</td></tr>`;
-  });
-  h+=`</tbody></table>`;
-  document.getElementById("gelCostRows").innerHTML=h;
-}
-const gelCostModal=document.getElementById("gelCostModal");
-function openGelCost(){renderGelCost();gelCostModal.hidden=false;}
-function closeGelCost(){gelCostModal.hidden=true;}
-document.getElementById("btnGelCost").addEventListener("click",openGelCost);
-document.getElementById("gelCostClose").addEventListener("click",closeGelCost);
-document.getElementById("gelCostDone").addEventListener("click",closeGelCost);
-gelCostModal.addEventListener("click",e=>{if(e.target===gelCostModal)closeGelCost();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!gelCostModal.hidden)closeGelCost();});
+/* ---------- mined resources modal ---------- */
+const btnMined=document.getElementById("btnMined");
+const minedDialog=dialogController.register({root:document.getElementById("minedModal"),panel:document.querySelector("#minedModal .modal"),opener:btnMined,initialFocus:()=>document.getElementById("minedVespium"),onOpen:renderMinedResources});
+function openMined(invoker){minedDialog.open(invoker);}
+function closeMined(){minedDialog.close();}
+document.getElementById("minedModal").addEventListener("input",e=>{
+  const resource=e.target.dataset.minedIncome;if(!resource)return;
+  mutateState(()=>{setMinedIncome(resource,e.target.value);});
+  renderMinedResources();scheduleSolve();
+});
 
 /* ---------- settings modal (max solve time) ---------- */
-const settingsModal=document.getElementById("settingsModal");
 const solveBudgetInput=document.getElementById("solveBudget");
 const solveBudgetVal=document.getElementById("solveBudgetVal");
 function fmtBudget(ms){return (ms/1000).toFixed(ms<1000?1:(ms%1000?1:0))+" s";}
 function syncBudgetUI(){const ms=Math.max(200,Math.min(60000,num(S.solveBudget)||2000));
   if(solveBudgetInput)solveBudgetInput.value=(ms/1000);if(solveBudgetVal)solveBudgetVal.textContent=fmtBudget(ms);}
-function openSettings(){syncBudgetUI();settingsModal.hidden=false;}
-function closeSettings(){settingsModal.hidden=true;}
-document.getElementById("btnSettings").addEventListener("click",openSettings);
-document.getElementById("settingsClose").addEventListener("click",closeSettings);
-document.getElementById("settingsDone").addEventListener("click",closeSettings);
-settingsModal.addEventListener("click",e=>{if(e.target===settingsModal)closeSettings();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!settingsModal.hidden)closeSettings();});
+const settingsDialog=dialogController.register({root:document.getElementById("settingsModal"),panel:document.querySelector("#settingsModal .modal"),opener:document.getElementById("btnSettings"),initialFocus:solveBudgetInput,onOpen:syncBudgetUI});
+function openSettings(invoker){settingsDialog.open(invoker);}
+function closeSettings(){settingsDialog.close();}
 if(solveBudgetInput)solveBudgetInput.addEventListener("input",()=>{
-  S.solveBudget=Math.round(Math.max(0.2,Math.min(15,Number(solveBudgetInput.value)||2))*1000);
+  mutateState(st=>{st.solveBudget=Math.round(Math.max(0.2,Math.min(15,Number(solveBudgetInput.value)||2))*1000);});
   if(solveBudgetVal)solveBudgetVal.textContent=fmtBudget(S.solveBudget);save();});
 
 /* ---------- collapsible crafting-data panel ---------- */
@@ -256,8 +266,8 @@ window.addEventListener("resize",()=>{if(!pricePoke.hidden)positionPoke();});
 function initCalib(){
   const it=document.getElementById("cbItem"), cp=document.getElementById("cbComp");
   if(it.options.length===0){
-    GAME_ORDER.forEach(n=>it.add(new Option(n,n)));
-    LEVELS.forEach(L=>cp.add(new Option(L+"× (level "+Math.round(Math.log2(L))+")",L)));
+    [...RAWS,...PRODUCTS].forEach(n=>it.add(new Option(n,n)));
+    LEVELS.forEach(L=>cp.add(new Option(compressionLabel(L)+" (level "+Math.round(Math.log2(L))+")",L)));
     it.value="Ingots"; cp.value="512";
   }
   const out=document.getElementById("cbOut"), apply=document.getElementById("cbApply");
@@ -270,43 +280,45 @@ function initCalib(){
       computed=sec*spd/mult;
       out.innerHTML=`base time = ${fmt(sec,2)} × ${fmt(spd,2)} ÷ ${fmt(mult,2)} = <b style="color:var(--amber)">${fmt(computed,2)}s</b><br>`+
         `currently set for ${item}: ${fmt(cur,2)}s &nbsp;·&nbsp; which predicts a ${fmt(predict,2)}s craft at these settings`+
-        (Math.abs(predict-sec)/sec>0.15?` <span style="color:#e0a">— off by ${fmt(Math.abs(predict-sec)/sec*100,0)}%, worth setting</span>`:` <span style="color:#6c9">— matches, base looks right</span>`);
+        (Math.abs(predict-sec)/sec>0.15?` <span class="calib-warning">— off by ${fmt(Math.abs(predict-sec)/sec*100,0)}%, worth setting</span>`:` <span style="color:#6c9">— matches, base looks right</span>`);
       apply.disabled=false;
     }else{
       computed=null;apply.disabled=true;
-      out.innerHTML=spd>0?`current ${item} base (${fmt(cur,2)}s) predicts a <b>${fmt(predict,2)}s</b> craft at ${L}× / ×${fmt(spd,2)}. Enter the real craft seconds to compare.`:`Enter that unit's speed × and a craft time to compute or verify.`;
+      out.innerHTML=spd>0?`current ${item} base (${fmt(cur,2)}s) predicts a <b>${fmt(predict,2)}s</b> craft at ${compressionLabel(L)} / ×${fmt(spd,2)}. Enter the real craft seconds to compare.`:`Enter that unit's speed × and a craft time to compute or verify.`;
     }
   }
   ["cbItem","cbComp","cbSpeed","cbSec"].forEach(id=>document.getElementById(id).addEventListener("input",recalc));
   apply.addEventListener("click",()=>{
     if(computed==null)return;
-    S.baseTime[it.value]=computed; save(); renderRecipes(); renderResults(); recalc();
+    mutateState(st=>{st.baseTime[it.value]=computed;}); save(); renderRecipes(); renderResults(); recalc();
   });
   recalc();
 }
 function renderAll(){
   renderModeSwitch();
-  renderLines();renderTargets();renderGel();renderRecipes();renderResults();
+  renderLines();renderTargets();renderMinedResources();renderRecipes();renderResults();
   document.getElementById("margin").value=S.margin||0;
   document.getElementById("marginv").textContent=fmt(S.margin||0,1)+"%";
   document.getElementById("maxTurbo").value=S.maxTurbo||0;
   document.getElementById("dupe").value=S.dupe||0;
 }
-renderAll();
+const initialState=initializeState(renderAll);
 initCalib();
 document.getElementById("saveind").textContent="auto-saves locally";
+if(initialState.recovery)showStateRecovery(initialState.recovery.raw,initialState.recovery.reason);
 function costRow(pi,li,ci,c){
+  const projectName=(S.projects[pi]&&S.projects[pi].name)||`Project ${pi+1}`;
   const opts=ALLITEMS.map(it=>`<option value="${it}" ${it===c.item?"selected":""}>${it}</option>`).join("");
   const txt=(c.qty!=null&&isFinite(c.qty))?formatGameNum(c.qty,4):"";
   return `<div class="cost-row">
-    <select data-citem="${pi}_${li}_${ci}">${opts}</select>
-    <input type="text" placeholder="qty" value="${txt}" data-cqty="${pi}_${li}_${ci}">
-    <button class="iconbtn" data-cdel="${pi}_${li}_${ci}" title="Remove item">×</button>
+    <select data-citem="${pi}_${li}_${ci}" aria-label="${htmlAttribute(projectName)} level ${li+1} item ${ci+1}">${opts}</select>
+    <input type="text" placeholder="qty" value="${txt}" data-cqty="${pi}_${li}_${ci}" aria-label="${htmlAttribute(projectName)} level ${li+1} ${htmlAttribute(c.item)} quantity">
+    <button class="iconbtn" data-cdel="${pi}_${li}_${ci}" title="Remove item" aria-label="Remove ${htmlAttribute(c.item)} from ${htmlAttribute(projectName)} level ${li+1}">×</button>
   </div>`;
 }
 // Read-only cost lines for one level of a catalog project (non-zero costs only).
 function catLevelView(L){
-  const parts=(L.costs||[]).filter(c=>c.qty).map(c=>`${escapeAttr(c.item)} <b class="mono">${formatGameNum(c.qty,2)}</b>`);
+  const parts=(L.costs||[]).filter(c=>c.qty).map(c=>`${htmlText(c.item)} <b class="mono">${formatGameNum(c.qty,2)}</b>`);
   return parts.length?parts.join(' <span style="color:var(--ink3)">·</span> '):'<span style="color:var(--ink3)">free</span>';
 }
 // Compact +1/−1 level-completion stepper for a shopping-list card (issue #87 item 3). Uses the same
@@ -314,9 +326,9 @@ function catLevelView(L){
 function projStepper(p,pi){
   const {span}=projSpan(p),done=projDone(p);
   return `<span class="lvl-step" title="Levels completed — increment as you finish them">
-    <button class="iconbtn" data-psdec="${pi}" ${done<=0?"disabled":""} title="Mark one fewer level done">−</button>
+    <button class="iconbtn" data-psdec="${pi}" ${done<=0?"disabled":""} title="Mark one fewer level done" aria-label="Mark one fewer ${htmlAttribute(p.name)} level complete">−</button>
     <span class="mono proj-mini" title="levels completed">${done}/${span}</span>
-    <button class="iconbtn" data-psinc="${pi}" ${done>=span?"disabled":""} title="Mark one more level done">+</button>
+    <button class="iconbtn" data-psinc="${pi}" ${done>=span?"disabled":""} title="Mark one more level done" aria-label="Mark one more ${htmlAttribute(p.name)} level complete">+</button>
   </span>`;
 }
 // The manual-order input. Numbered projects run FIRST, in numeric order; blank means "no opinion" and
@@ -329,32 +341,34 @@ function projPrioField(p,pi){
   const title=off
     ? "Only used when “Complete projects one at a time” is on — turn it on in the toggle above to set an order."
     : "Manual order — numbered projects run first, in numeric order (1, 2, 3…). Leave blank and the planner picks where it goes, after the numbered ones. Projects that unlock materials are always scheduled ahead of everything.";
-  return `<label class="proj-prio${off?" disabled":""}" title="${escapeAttr(title)}"><input type="number" class="pprio" min="1" step="1" inputmode="numeric" data-pprio="${pi}" value="${p.prio!=null?p.prio:""}" placeholder="–"${off?" disabled":""}>order</label>`;
+  return `<label class="proj-prio${off?" disabled":""}" title="${htmlAttribute(title)}"><input type="number" class="pprio" min="1" step="1" inputmode="numeric" data-pprio="${pi}" value="${p.prio!=null?p.prio:""}" placeholder="–"${off?" disabled":""} aria-label="${htmlAttribute(p.name)} schedule order">order</label>`;
 }
 // Compact card for a catalog-sourced project: name is a fixed label, costs are
-// read-only, user only controls on/off, level range, order, and remove. Reuses
+// read-only, user only controls on/off, level range, "1st", and remove. Reuses
 // the same data-* hooks as the editable card so existing handlers apply.
 function compactProjCard(p,pi){
   const lv=p.levels||[];
   const view=lv.map((L,li)=>`<div class="cat-lvl"><span class="cat-lvl-n">Lv ${li+1}</span><span>${catLevelView(L)}</span></div>`).join("");
-  const desc=p.description?`<span class="cat-card-desc">${escapeAttr(p.description)}</span>`:"";
+  const desc=p.description?`<span class="cat-card-desc">${htmlText(p.description)}</span>`:"";
   const single=lv.length<=1;
   const range=single
     ? `<span class="proj-lvls one">1 level</span>`
-    : `<span class="proj-lvls">lv <input type="number" min="1" max="${lv.length}" step="1" data-pfrom="${pi}" value="${p.from||1}"> → <input type="number" min="1" max="${lv.length}" step="1" data-pto="${pi}" value="${p.to||lv.length}"></span>`;
+    : `<span class="proj-lvls">lv <input type="number" min="1" max="${lv.length}" step="1" data-pfrom="${pi}" value="${p.from||1}" aria-label="${htmlAttribute(p.name)} starting level"> → <input type="number" min="1" max="${lv.length}" step="1" data-pto="${pi}" value="${p.to||lv.length}" aria-label="${htmlAttribute(p.name)} ending level"></span>`;
+  const bodyId=`projectBody${pi}`;
+  const disclosureLabel=`${p._open?"Hide":"Show"} level costs for ${htmlAttribute(p.name)}`;
   return `<div class="proj cat-card ${p._open?"open":""}" data-pi="${pi}">
     <div class="proj-h">
-      <span class="pchev" data-ptoggle="${pi}" title="Show level costs">▸</span>
-      <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule">
-      <span class="pname-static">${escapeAttr(p.name)}${desc}</span>
+      <button type="button" class="pchev" data-ptoggle="${pi}" title="${disclosureLabel}" aria-label="${disclosureLabel}" aria-expanded="${p._open?"true":"false"}" aria-controls="${bodyId}">▸</button>
+      <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule" aria-label="Include ${htmlAttribute(p.name)} in schedule">
+      <span class="pname-static">${htmlText(p.name)}${desc}</span>
       <div class="proj-tools">
         ${projPrioField(p,pi)}
         ${range}
         ${projStepper(p,pi)}
-        <button class="iconbtn" data-pdel="${pi}" title="Remove from list">×</button>
+        <button class="iconbtn" data-pdel="${pi}" title="Remove from list" aria-label="Remove ${htmlAttribute(p.name)} from shopping list">×</button>
       </div>
     </div>
-    <div class="proj-b"><div class="cat-lvls">${view}</div></div>
+    <div class="proj-b" id="${bodyId}"><div class="cat-lvls">${view}</div></div>
   </div>`;
 }
 function projCard(p,pi){
@@ -363,42 +377,37 @@ function projCard(p,pi){
   const lvlHtml=lv.map((L,li)=>{
     const rows=(L.costs||[]).map((c,ci)=>costRow(pi,li,ci,c)).join("");
     return `<div class="lvl-card">
-      <div class="lvl-h"><span>Level ${li+1}</span><span class="lvl-del" data-pdellvl="${pi}" data-li="${li}" title="Delete level">✕ remove</span></div>
+      <div class="lvl-h"><span>Level ${li+1}</span><button type="button" class="lvl-del" data-pdellvl="${pi}" data-li="${li}" title="Delete level" aria-label="Delete ${htmlAttribute(p.name)} level ${li+1}">✕ remove</button></div>
       ${rows||'<div class="proj-mini" style="margin-bottom:5px">No items — add one.</div>'}
       <button class="btn ghost proj-add-lvl" data-paddcost="${pi}" data-li="${li}">+ item</button>
     </div>`;
   }).join("");
+  const bodyId=`projectBody${pi}`;
+  const disclosureLabel=`${p._open?"Hide":"Show"} level costs for ${htmlAttribute(p.name)}`;
   return `<div class="proj ${p._open?"open":""}" data-pi="${pi}">
     <div class="proj-h">
-      <span class="pchev" data-ptoggle="${pi}">▸</span>
-      <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule">
-      <input type="text" class="pname" data-pname="${pi}" value="${escapeAttr(p.name)}" placeholder="Project name">
+      <button type="button" class="pchev" data-ptoggle="${pi}" aria-label="${disclosureLabel}" aria-expanded="${p._open?"true":"false"}" aria-controls="${bodyId}">▸</button>
+      <input type="checkbox" data-pon="${pi}" ${p.on?"checked":""} title="Include in schedule" aria-label="Include ${htmlAttribute(p.name)} in schedule">
+      <input type="text" class="pname" data-pname="${pi}" value="${htmlAttribute(p.name)}" placeholder="Project name" aria-label="Project name">
       <div class="proj-tools">
         ${projPrioField(p,pi)}
-        <span class="proj-lvls">lv <input type="number" min="1" step="1" data-pfrom="${pi}" value="${p.from||1}"> → <input type="number" min="1" step="1" data-pto="${pi}" value="${p.to||lv.length||1}"></span>
+        <span class="proj-lvls">lv <input type="number" min="1" step="1" data-pfrom="${pi}" value="${p.from||1}" aria-label="${htmlAttribute(p.name)} starting level"> → <input type="number" min="1" step="1" data-pto="${pi}" value="${p.to||lv.length||1}" aria-label="${htmlAttribute(p.name)} ending level"></span>
         ${projStepper(p,pi)}
-        <button class="iconbtn" data-pdup="${pi}" title="Duplicate" style="font-size:13px">⧉</button>
-        <button class="iconbtn" data-pdel="${pi}" title="Delete project">×</button>
+        <button class="iconbtn" data-pdup="${pi}" title="Duplicate" aria-label="Duplicate ${htmlAttribute(p.name)}" style="font-size:13px">⧉</button>
+        <button class="iconbtn" data-pdel="${pi}" title="Delete project" aria-label="Delete ${htmlAttribute(p.name)}">×</button>
       </div>
     </div>
-    <div class="proj-b">
+    <div class="proj-b" id="${bodyId}">
       ${lvlHtml}
-      <button class="btn ghost proj-add-lvl" data-paddlvl="${pi}" style="margin-top:2px">+ level</button>
+      <button class="btn ghost proj-add-lvl" data-paddlvl="${pi}" style="margin-top:2px" aria-label="Add level to ${htmlAttribute(p.name)}">+ level</button>
     </div>
   </div>`;
 }
 function renderInv(){
   const box=document.getElementById("invRows");
-  const tag=it=>KIND[it]==="raw"?'<span class="ty raw">raw</span>':KIND[it]==="fin"?'<span class="ty fin">assembly</span>':'<span class="ty pr">craft</span>';
-  const rows=(items)=>items.map(it=>{
-    const v=S.inventory[it];
-    const txt=S.inventoryText[it]!=null?S.inventoryText[it]:(v!=null?formatGameNum(v,4):"");
-    return `<div class="price-row"><div class="pnm">${tag(it)}${it}</div><input type="text" data-inv="${it}" placeholder="0" value="${txt}"></div>`;
-  }).join("");
-  box.innerHTML=rows(GAME_ORDER);
+  renderItemValueRows(box,S.inventoryText,S.inventory,"inv","0","");
 }
 function renderProjects(){
-  if(!S.projects)S.projects=[];
   const box=document.getElementById("projList");
   box.innerHTML=S.projects.length?S.projects.map((p,pi)=>projCard(p,pi)).join("")
     :`<div class="proj-mini" style="padding:6px 2px">No projects yet — add one to start building a schedule.</div>`;
@@ -407,8 +416,8 @@ function renderProjects(){
   renderInv();
   if(typeof renderCatalog==="function")renderCatalog();
 }
-document.getElementById("projSeqToggle").addEventListener("change",e=>{S.projectSeq=e.target.checked;renderProjects();save();scheduleSolve();});
-document.getElementById("projGateToggle").addEventListener("change",e=>{S.projectGate=!e.target.checked;save();scheduleSolve();});
+document.getElementById("projSeqToggle").addEventListener("change",e=>{mutateState(st=>{st.projectSeq=e.target.checked;});renderProjects();save();scheduleSolve();});
+document.getElementById("projGateToggle").addEventListener("change",e=>{mutateState(st=>{st.projectGate=!e.target.checked;});save();scheduleSolve();});
 
 /* ---------- project catalog (static, read-only source list) ---------- */
 const CATALOG=(typeof PROJECT_CATALOG!=="undefined"&&Array.isArray(PROJECT_CATALOG))?PROJECT_CATALOG:[];
@@ -417,10 +426,11 @@ const projectHasCat=catId=>(S.projects||[]).some(p=>p.catId===catId);
 function addCatalogProject(catId){
   const src=CATALOG.find(c=>c.catId===catId);
   if(!src||projectHasCat(catId))return;
-  S.projects.push({
-    id:newId(),catId:src.catId,name:src.name,description:src.description||"",
-    on:true,prio:null,from:1,to:src.levels.length||1,
-    levels:JSON.parse(JSON.stringify(src.levels)),_open:false
+  mutateState(st=>{st.projects.push({
+      id:newId(),catId:src.catId,name:src.name,description:src.description||"",
+      on:true,prio:null,from:1,to:src.levels.length||1,done:0,
+      levels:JSON.parse(JSON.stringify(src.levels)),_open:false
+    });
   });
   renderProjects();renderCatalog();save();scheduleSolve();
 }
@@ -433,10 +443,10 @@ function renderCatalog(){
   list.innerHTML=items.length?items.map(c=>{
     const has=projectHasCat(c.catId);
     const lvls=c.levels.length;
-    const meta=`${lvls} level${lvls===1?"":"s"}${c.description?" · "+escapeAttr(c.description):""}`;
+    const meta=`${lvls} level${lvls===1?"":"s"}${c.description?" · "+htmlText(c.description):""}`;
     return `<div class="cat-row${has?" added":""}">
-      <div class="cat-row-info"><span class="cat-row-name">${escapeAttr(c.name)}</span><span class="cat-row-meta">${meta}</span></div>
-      <button class="btn ${has?"ghost":"primary"} cat-add" data-cat-add="${escapeAttr(c.catId)}" ${has?"disabled":""}>${has?"Added":"Add"}</button>
+      <div class="cat-row-info"><span class="cat-row-name">${htmlText(c.name)}</span><span class="cat-row-meta">${meta}</span></div>
+      <button class="btn ${has?"ghost":"primary"} cat-add" data-cat-add="${htmlAttribute(c.catId)}" aria-label="${has?"Added":"Add"} ${htmlAttribute(c.name)}${has?"":" to shopping list"}" ${has?"disabled":""}>${has?"Added":"Add"}</button>
     </div>`;
   }).join(""):`<div class="proj-mini" style="padding:6px 2px">No matching projects.</div>`;
 }
@@ -448,83 +458,81 @@ if(catListEl)catListEl.addEventListener("click",e=>{
 const catSearchEl=document.getElementById("catSearch");
 if(catSearchEl)catSearchEl.addEventListener("input",e=>{catQuery=e.target.value;renderCatalog();});
 
-const projModal=document.getElementById("projModal");
-function openProjects(){renderProjects();renderCatalog();projModal.hidden=false;}
-function closeProjects(){projModal.hidden=true;}
-document.getElementById("btnProjects").addEventListener("click",openProjects);
-document.getElementById("projClose").addEventListener("click",closeProjects);
-document.getElementById("projDone").addEventListener("click",closeProjects);
-projModal.addEventListener("click",e=>{if(e.target===projModal)closeProjects();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!projModal.hidden)closeProjects();});
+const projectsDialog=dialogController.register({root:document.getElementById("projModal"),panel:document.querySelector("#projModal .modal"),opener:document.getElementById("btnProjects"),initialFocus:()=>document.getElementById("projSeqToggle"),onOpen:()=>{renderProjects();renderCatalog();}});
+function openProjects(invoker){projectsDialog.open(invoker);}
+function closeProjects(){projectsDialog.close();}
 document.getElementById("projAdd").addEventListener("click",()=>{
-  S.projects.push({id:newId(),name:"New project",on:true,from:1,to:1,levels:[{costs:[]}],_open:true});
+  mutateState(st=>{st.projects.push({id:newId(),name:"New project",on:true,prio:null,from:1,to:1,done:0,levels:[{costs:[]}],_open:true});});
   renderProjects();save();scheduleSolve();
 });
 document.getElementById("projClear").addEventListener("click",()=>{
   if(!(S.projects||[]).length)return;
   if(!confirm("Remove all projects from the shopping list? This clears every added catalog project and custom project."))return;
-  S.projects=[];
+  mutateState(st=>{st.projects=[];});
   renderProjects();save();scheduleSolve();
 });
 document.getElementById("projInvClear").addEventListener("click",()=>{
   if(!confirm("Clear all inventory amounts?"))return;
-  ALLITEMS.forEach(it=>{S.inventory[it]=null;S.inventoryText[it]="";});
+  mutateState(st=>{ALLITEMS.forEach(it=>{st.inventory[it]=null;st.inventoryText[it]="";});});
   renderInv();scheduleSolve();
 });
 document.getElementById("projList").addEventListener("click",e=>{
   const t=e.target,g=a=>t.getAttribute(a);
   let v;
-  if((v=g("data-ptoggle"))!=null){S.projects[+v]._open=!S.projects[+v]._open;renderProjects();return;}
-  if((v=g("data-pdel"))!=null){if(confirm("Delete this project?")){S.projects.splice(+v,1);renderProjects();save();scheduleSolve();}return;}
-  if((v=g("data-pdup"))!=null){const c=JSON.parse(JSON.stringify(S.projects[+v]));c.id=newId();c.name=(c.name||"Project")+" copy";c._open=true;S.projects.splice(+v+1,0,c);renderProjects();save();scheduleSolve();return;}
-  if((v=g("data-paddlvl"))!=null){const p=S.projects[+v];p.levels.push({costs:[]});p.to=p.levels.length;renderProjects();save();scheduleSolve();return;}
-  if((v=g("data-pdellvl"))!=null){const pi=+v,li=+g("data-li"),p=S.projects[pi];p.levels.splice(li,1);if(p.levels.length===0)p.levels.push({costs:[]});if(p.to>p.levels.length)p.to=p.levels.length;if(p.from>p.levels.length)p.from=p.levels.length;renderProjects();save();scheduleSolve();return;}
-  if((v=g("data-paddcost"))!=null){const pi=+v,li=+g("data-li");S.projects[pi].levels[li].costs.push({item:PRODUCTS[0],qty:null});renderProjects();save();scheduleSolve();return;}
-  if((v=g("data-cdel"))!=null){const[pi,li,ci]=v.split("_").map(Number);S.projects[pi].levels[li].costs.splice(ci,1);renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-ptoggle"))!=null){mutateState(st=>{st.projects[+v]._open=!st.projects[+v]._open;});renderProjects();const disclosure=document.querySelector(`[data-ptoggle="${v}"]`);if(disclosure)disclosure.focus();return;}
+  if((v=g("data-pdel"))!=null){if(confirm("Delete this project?")){mutateState(st=>{st.projects.splice(+v,1);});renderProjects();save();scheduleSolve();}return;}
+  if((v=g("data-pdup"))!=null){mutateState(st=>{const c=JSON.parse(JSON.stringify(st.projects[+v]));c.id=newId();c.name=(c.name||"Project")+" copy";c._open=true;st.projects.splice(+v+1,0,c);});renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-paddlvl"))!=null){mutateState(st=>{const p=st.projects[+v];p.levels.push({costs:[]});p.to=p.levels.length;});renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-pdellvl"))!=null){const pi=+v,li=+g("data-li");mutateState(st=>{const p=st.projects[pi];p.levels.splice(li,1);if(p.levels.length===0)p.levels.push({costs:[]});if(p.to>p.levels.length)p.to=p.levels.length;if(p.from>p.levels.length)p.from=p.levels.length;});renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-paddcost"))!=null){const pi=+v,li=+g("data-li");mutateState(st=>{st.projects[pi].levels[li].costs.push({item:PRODUCTS[0],qty:null});});renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-cdel"))!=null){const[pi,li,ci]=v.split("_").map(Number);mutateState(st=>{st.projects[pi].levels[li].costs.splice(ci,1);});renderProjects();save();scheduleSolve();return;}
   // +1/−1 level completion on a shopping-list card (issue #87 item 3) — clamped to the from→to span.
-  if((v=g("data-psinc"))!=null||(v=g("data-psdec"))!=null){const inc=g("data-psinc")!=null,p=S.projects[+v];if(!p)return;const {span}=projSpan(p);p.done=Math.max(0,Math.min(span,projDone(p)+(inc?1:-1)));renderProjects();save();scheduleSolve();return;}
+  if((v=g("data-psinc"))!=null||(v=g("data-psdec"))!=null){const inc=g("data-psinc")!=null,p=S.projects[+v];if(!p)return;mutateState(()=>{const {span}=projSpan(p);p.done=Math.max(0,Math.min(span,projDone(p)+(inc?1:-1)));});renderProjects();save();scheduleSolve();return;}
 });
 document.getElementById("projList").addEventListener("input",e=>{
   const t=e.target,g=a=>t.getAttribute(a);let v;
-  if((v=g("data-pname"))!=null){S.projects[+v].name=t.value;save();scheduleSolve();return;}
-  if((v=g("data-pfrom"))!=null){S.projects[+v].from=Math.max(1,Math.floor(num(t.value)||1));save();scheduleSolve();return;}
-  if((v=g("data-pto"))!=null){S.projects[+v].to=Math.max(1,Math.floor(num(t.value)||1));save();scheduleSolve();return;}
-  if((v=g("data-pprio"))!=null){const n=Math.floor(num(t.value));S.projects[+v].prio=(n>=1)?n:null;save();scheduleSolve();return;}
-  if((v=g("data-cqty"))!=null){const[pi,li,ci]=v.split("_").map(Number);S.projects[pi].levels[li].costs[ci].qty=parseGameNum(t.value);save();scheduleSolve();return;}
+  if((v=g("data-pname"))!=null){
+    mutateState(st=>{st.projects[+v].name=t.value;});
+    const disclosure=t.closest(".proj").querySelector("[data-ptoggle]");
+    if(disclosure){const label=`${S.projects[+v]._open?"Hide":"Show"} level costs for ${t.value.trim()||"untitled project"}`;disclosure.setAttribute("aria-label",label);disclosure.title=label;}
+    save();scheduleSolve();return;
+  }
+  if((v=g("data-pfrom"))!=null){mutateState(st=>{st.projects[+v].from=Math.max(1,Math.floor(num(t.value)||1));});save();scheduleSolve();return;}
+  if((v=g("data-pto"))!=null){mutateState(st=>{st.projects[+v].to=Math.max(1,Math.floor(num(t.value)||1));});save();scheduleSolve();return;}
+  if((v=g("data-pprio"))!=null){const n=Math.floor(num(t.value));mutateState(st=>{st.projects[+v].prio=(n>=1)?n:null;});save();scheduleSolve();return;}
+  if((v=g("data-cqty"))!=null){const[pi,li,ci]=v.split("_").map(Number);mutateState(st=>{st.projects[pi].levels[li].costs[ci].qty=parseGameNum(t.value);});save();scheduleSolve();return;}
 });
 document.getElementById("projList").addEventListener("change",e=>{
   const t=e.target,g=a=>t.getAttribute(a);let v;
-  if((v=g("data-pon"))!=null){S.projects[+v].on=t.checked;save();scheduleSolve();return;}
-  if((v=g("data-citem"))!=null){const[pi,li,ci]=v.split("_").map(Number);S.projects[pi].levels[li].costs[ci].item=t.value;save();scheduleSolve();return;}
+  if((v=g("data-pon"))!=null){mutateState(st=>{st.projects[+v].on=t.checked;});save();scheduleSolve();return;}
+  if((v=g("data-citem"))!=null){const[pi,li,ci]=v.split("_").map(Number);mutateState(st=>{st.projects[pi].levels[li].costs[ci].item=t.value;});save();scheduleSolve();return;}
 });
 document.getElementById("invRows").addEventListener("input",e=>{
   const it=e.target.getAttribute("data-inv");if(!it)return;
-  S.inventoryText[it]=e.target.value;S.inventory[it]=parseGameNum(e.target.value);save();scheduleSolve();
+  mutateState(st=>{st.inventoryText[it]=e.target.value;st.inventory[it]=parseGameNum(e.target.value);});save();scheduleSolve();
 });
 
 /* ---------- Progress tracker modal ---------- */
 // Levels completed for a project, clamped to its from→to span (non-destructive).
 function projSpan(p){const n=(p.levels||[]).length;const from=Math.max(1,Math.min(n||1,Math.floor(num(p.from)||1)));const to=Math.max(from,Math.min(n,Math.floor(num(p.to)||n)));return {from,to,span:to-from+1};}
 function projDone(p){const {span}=projSpan(p);return Math.max(0,Math.min(span,Math.floor(num(p.done)||0)));}
-function renderProgress(){
-  const list=document.getElementById("progList");
+// The summary block only — bar, level counts, remaining time. Split out from renderProgress because a
+// solve landing has to refresh the time WITHOUT rebuilding the level chips below it: those are
+// focusable, and replacing them would yank focus out from under whoever is tabbing through them.
+function renderProgressSummary(){
   const sum=document.getElementById("progSummary");
-  if(!list||!sum)return;
+  if(!sum)return;
   const active=(S.projects||[]).filter(p=>p.on&&(p.levels||[]).length);
-  if(!active.length){
-    sum.innerHTML="";
-    list.innerHTML=`<div class="notice info">No active projects. Open <b>Shopping list</b>, add or tick on a project, then track its level progress here.</div>`;
-    return;
-  }
+  if(!active.length){sum.innerHTML="";return;}
   let totalLv=0,doneLv=0;
   active.forEach(p=>{const {span}=projSpan(p);totalLv+=span;doneLv+=projDone(p);});
   // Read the CACHED project solve rather than running one. This was the last synchronous optimize()
   // in the app: it froze the main thread for the whole solve budget, and because every chip click
   // also calls scheduleSolve(), each click solved the same plan twice — once blocking, once in the
-  // worker. `renderT` (a debounce is queued) or `_solvePending` (a worker solve is in flight, from
-  // results.js) means the cache no longer matches the state the user is looking at, so the eta reads
-  // "recalculating…" until renderProjectResults repaints this modal with the real answer.
-  const solving=(renderT!=null)||(_solvePending!=null);
+  // worker. `renderT` (a debounce is queued) or an active solve request means the cache no longer
+  // matches the state the user is looking at, so the time reads "recalculating…" until the solve
+  // lands and renderProjectResults calls back through refreshProgressIfOpen.
+  const solving=(renderT!=null)||solveService.status().active;
   const res=(S.mode==="project"&&!solving)?_lastProjectRes:null;
   const remLv=totalLv-doneLv;
   const pct=totalLv?Math.round(doneLv/totalLv*100):0;
@@ -536,6 +544,18 @@ function renderProgress(){
       <div class="prog-metric"><div class="pm-v">${remLv}</div><div class="pm-l">levels left</div></div>
       <div class="prog-metric"><div class="pm-v">${etaTxt}</div><div class="pm-l">time remaining</div></div>
     </div>${(res&&!res.empty&&!res.feasible&&remLv>0)?`<div class="notice warn" style="margin:10px 0 0;font-size:11.5px">Plan isn't fully sustainable with current lines — see the main panel for blocked items.</div>`:""}`;
+}
+function renderProgress(){
+  const list=document.getElementById("progList");
+  const sum=document.getElementById("progSummary");
+  if(!list||!sum)return;
+  const active=(S.projects||[]).filter(p=>p.on&&(p.levels||[]).length);
+  if(!active.length){
+    sum.innerHTML="";
+    list.innerHTML=`<div class="notice info">No active projects. Open <b>Shopping list</b>, add or tick on a project, then track its level progress here.</div>`;
+    return;
+  }
+  renderProgressSummary();
   list.innerHTML=active.map(p=>{
     const {from,to,span}=projSpan(p);
     const done=projDone(p);
@@ -543,13 +563,15 @@ function renderProgress(){
     const chips=[];
     for(let L=from;L<=to;L++){
       const idx=L-from, isDone=idx<done, isNext=idx===done;
-      chips.push(`<button class="prog-lvl${isDone?" done":""}${isNext?" next":""}" data-pid="${escapeAttr(p.id)}" data-lvl="${L}" title="${isDone?"Completed — click to undo":"Mark completed through level "+L}"><span class="pl-box"></span>Lv ${L}</button>`);
+      const projectName=p.name||"Project";
+      const chipLabel=isDone?`Undo ${projectName} level ${L} completion`:`Mark ${projectName} completed through level ${L}`;
+      chips.push(`<button class="prog-lvl${isDone?" done":""}${isNext?" next":""}" data-pid="${htmlAttribute(p.id)}" data-lvl="${L}" aria-label="${htmlAttribute(chipLabel)}" title="${htmlAttribute(chipLabel)}"><span class="pl-box"></span>Lv ${L}</button>`);
     }
-    const desc=p.description?`<span class="prog-desc">${escapeAttr(p.description)}</span>`:"";
+    const desc=p.description?`<span class="prog-desc">${htmlText(p.description)}</span>`:"";
     return `<div class="prog-proj${complete?" complete":""}">
       <div class="prog-proj-h">
-        <div class="prog-proj-name">${escapeAttr(p.name||"Project")}${complete?' <span class="pill craft" style="font-size:9px">done</span>':""}${desc}</div>
-        <div class="prog-proj-meta"><span class="mono">${done}/${span}</span>${done>0?`<button class="prog-reset" data-preset="${escapeAttr(p.id)}" title="Reset this project's progress">reset</button>`:""}</div>
+        <div class="prog-proj-name">${htmlText(p.name||"Project")}${complete?' <span class="pill craft" style="font-size:9px">done</span>':""}${desc}</div>
+        <div class="prog-proj-meta"><span class="mono">${done}/${span}</span>${done>0?`<button class="prog-reset" data-preset="${htmlAttribute(p.id)}" aria-label="Reset ${htmlAttribute(p.name||"Project")} progress" title="Reset ${htmlAttribute(p.name||"Project")} progress">reset</button>`:""}</div>
       </div>
       <div class="prog-lvls">${chips.join("")}</div>
     </div>`;
@@ -558,18 +580,20 @@ function renderProgress(){
 function setProjDone(pid,newDone){
   const p=(S.projects||[]).find(x=>x.id===pid);if(!p)return;
   const {span}=projSpan(p);
-  p.done=Math.max(0,Math.min(span,Math.floor(newDone)));
-  // scheduleSolve BEFORE renderProgress: the modal reads renderT to know the cached plan it's about
-  // to print is already out of date, and shows "recalculating…" instead of last click's eta.
+  mutateState(()=>{p.done=Math.max(0,Math.min(span,Math.floor(newDone)));});
+  // scheduleSolve BEFORE renderProgress: the modal reads renderT to know its cached plan is stale.
   save();scheduleSolve();renderProgress();
 }
-const progModal=document.getElementById("progModal");
-function openProgress(){renderProgress();progModal.hidden=false;}
-function closeProgress(){progModal.hidden=true;}
-document.getElementById("progClose").addEventListener("click",closeProgress);
-document.getElementById("progDone").addEventListener("click",closeProgress);
-progModal.addEventListener("click",e=>{if(e.target===progModal)closeProgress();});
-document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!progModal.hidden)closeProgress();});
+// Called by renderProjectResults when a solve lands: the tracker reads the cached plan, so it needs
+// telling that the cache is fresh again. Summary only — never the level chips, so a solve completing
+// in the background can't move the user's focus. No-op when the modal isn't on screen.
+function refreshProgressIfOpen(){
+  const modal=document.getElementById("progModal");
+  if(modal&&!modal.hidden)renderProgressSummary();
+}
+const progressDialog=dialogController.register({root:document.getElementById("progModal"),panel:document.querySelector("#progModal .modal"),opener:null,initialFocus:()=>document.getElementById("progDone"),onOpen:renderProgress});
+function openProgress(invoker){progressDialog.open(invoker);}
+function closeProgress(){progressDialog.close();}
 document.getElementById("progList").addEventListener("click",e=>{
   const reset=e.target.closest("[data-preset]");
   if(reset){setProjDone(reset.getAttribute("data-preset"),0);return;}
@@ -584,12 +608,18 @@ document.getElementById("progList").addEventListener("click",e=>{
 document.getElementById("progResetAll").addEventListener("click",()=>{
   if(!(S.projects||[]).some(p=>projDone(p)>0))return;
   if(!confirm("Reset completed-level progress on all projects?"))return;
-  (S.projects||[]).forEach(p=>{p.done=0;});
-  save();scheduleSolve();renderProgress();   // solve first so the modal knows its cached eta is stale
+  mutateState(st=>{(st.projects||[]).forEach(p=>{p.done=0;});});
+  // scheduleSolve BEFORE renderProgress: the modal reads renderT to know its cached plan is stale.
+  save();scheduleSolve();renderProgress();
 });
 
 /* ---------- Step-by-step plan modal ---------- */
-function itemTier(it){if(it===GEL||RAWS.includes(it))return 0;if(it==="Frames")return 2;if(it==="Wire")return 3;return 1;}
+function itemTier(it,seen){
+  if(RAWS.includes(it)||it===GEL)return 0;
+  seen=seen||new Set();if(seen.has(it))return 0;seen.add(it);
+  const deps=(RECIPE[it]&&RECIPE[it].inputs||[]).filter(k=>RAWS.includes(k)||PRODUCTS.includes(k));
+  return deps.length?1+Math.max(...deps.map(k=>itemTier(k,new Set(seen)))):1;
+}
 // Issue #69: let the user set a project complete or change its levels without leaving this page.
 // Reuses the same fields the Shopping list & Progress tracker edit (on / from / to / done), so all
 // three views stay in sync. Completion = every level in the from→to span checked off (done=span).
@@ -598,17 +628,18 @@ function stepsProjControls(){
   if(!active.length)return "";
   const rows=active.map(p=>{
     const {from,to,span}=projSpan(p),done=projDone(p),complete=done>=span;
+    const name=p.name||"Project";
     const badge=complete?' <span class="pill craft" style="font-size:9px">done</span>':"";
     return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;border-top:1px solid var(--line)">
-      <input type="checkbox" data-spon="${escapeAttr(p.id)}" ${p.on?"checked":""} title="Include in the plan">
-      <span style="flex:1 1 130px;min-width:110px;${complete?"color:var(--ink3)":""}">${escapeAttr(p.name||"Project")}${badge}</span>
-      <span class="proj-mini" style="white-space:nowrap">lv <input type="number" min="1" step="1" data-spfrom="${escapeAttr(p.id)}" value="${from}" style="width:46px"> → <input type="number" min="1" step="1" data-spto="${escapeAttr(p.id)}" value="${to}" style="width:46px"></span>
+      <input type="checkbox" data-spon="${htmlAttribute(p.id)}" ${p.on?"checked":""} aria-label="Include ${htmlAttribute(name)} in the plan" title="Include ${htmlAttribute(name)} in the plan">
+      <span style="flex:1 1 130px;min-width:110px;${complete?"color:var(--ink3)":""}">${htmlText(name)}${badge}</span>
+      <span class="proj-mini" style="white-space:nowrap">lv <input type="number" min="1" step="1" data-spfrom="${htmlAttribute(p.id)}" value="${from}" aria-label="${htmlAttribute(name)} starting level" style="width:46px"> → <input type="number" min="1" step="1" data-spto="${htmlAttribute(p.id)}" value="${to}" aria-label="${htmlAttribute(name)} ending level" style="width:46px"></span>
       <span class="lvl-step" title="Mark levels done one at a time">
-        <button class="iconbtn" data-spdec="${escapeAttr(p.id)}" ${done<=0?"disabled":""} title="Mark one fewer level done">−</button>
+        <button class="iconbtn" data-spdec="${htmlAttribute(p.id)}" ${done<=0?"disabled":""} aria-label="Mark one fewer ${htmlAttribute(name)} level done" title="Mark one fewer ${htmlAttribute(name)} level done">−</button>
         <span class="mono proj-mini" title="levels completed">${done}/${span}</span>
-        <button class="iconbtn" data-spinc="${escapeAttr(p.id)}" ${done>=span?"disabled":""} title="Mark one more level done">+</button>
+        <button class="iconbtn" data-spinc="${htmlAttribute(p.id)}" ${done>=span?"disabled":""} aria-label="Mark one more ${htmlAttribute(name)} level done" title="Mark one more ${htmlAttribute(name)} level done">+</button>
       </span>
-      <button class="btn ghost" style="padding:2px 9px;font-size:11px" data-spcomplete="${escapeAttr(p.id)}">${complete?"Reopen":"Mark complete"}</button>
+      <button class="btn ghost" style="padding:2px 9px;font-size:11px" data-spcomplete="${htmlAttribute(p.id)}" aria-label="${complete?"Reopen":"Mark"} ${htmlAttribute(name)} ${complete?"project":"complete"}">${complete?"Reopen":"Mark complete"}</button>
     </div>`;
   }).join("");
   // Rows only — the caller (renderProjectResults) wraps these in a collapsible <details> panel.
@@ -620,19 +651,22 @@ function stepsProjControls(){
 function stepPlanHtml(res){
   if(!res||res.empty||!res.phases||!res.phases.length)return "";
   // "Set & forget" mode (S.projLineMode) pins one job per line for the whole phase, so every
-  // "then …" instruction disappears — the intro has to promise that instead of explaining splits.
+  // "then …" instruction disappears — the intro has to describe that instead of explaining splits.
+  // It must NOT promise that everything lands together: the schedule minimises the SLOWEST item's
+  // finish and never penalises finishing early, so a line with spare capacity genuinely does come in
+  // ahead of the phase (and keeps producing). Each line's own "until ~" readout is the honest detail.
   const isStatic=S.projLineMode==="static";
   let h=`<p class="help" style="margin:0 0 12px">${isStatic
       ?(res.sequenced
-        ?"Do these phases <b>in order</b>. Set each line once and leave it — no line ever switches jobs. Items finish at slightly different times; the last one sets the phase time. Reset the lines when you start the next phase."
+        ?"Do these phases <b>in order</b>. Set each line once and leave it — no line ever switches jobs. The slowest item sets the phase time; anything with spare line capacity finishes earlier and keeps producing. Reset the lines when you start the next phase."
         :res.waved
-        ?"Do these waves <b>in order</b> — finish a wave before starting the next so the unlocks land first. Set each line once and leave it — no line ever switches jobs. Items finish at slightly different times; the last one sets the phase time."
-        :"Set each line once and leave it — no line ever switches jobs. Items finish at slightly different times; the last one sets the phase time.")
+        ?"Do these waves <b>in order</b> — finish a wave before starting the next so the unlocks land first. Set each line once and leave it — no line ever switches jobs. The slowest item sets the wave time; anything with spare line capacity finishes earlier and keeps producing."
+        :"Set each line once and leave it — no line ever switches jobs. The slowest item sets the finish time; anything with spare line capacity finishes earlier and keeps producing.")
       :res.sequenced
       ?"Do these phases <b>in order</b>. Within a phase, a line listing two jobs splits its time — do the input job first so you don't stall. Reset the lines when you start the next phase."
       :res.waved
       ?"Do these waves <b>in order</b> — finish a wave before starting the next so the unlocks land first. Within a wave, a line listing two jobs splits its time; do the input job first."
-      :"Set every line as shown and let it run. A line listing two jobs splits its time across the run; do the input job first."} Total ≈ <b>${fmtDuration(res.eta)}</b>. <span style="color:var(--ink3)">Clock times count from the <b>plan start</b> above — edit it or tap “Now” to re-anchor.</span></p>`;
+      :"Set every line as shown and let it run. A line listing two jobs splits its time across the run; do the input job first."} ${res.partial?"Currently plannable work":res.feasible?"Total":"No finish time"} ${res.feasible||res.partial?`≈ <b>${fmtDuration(res.eta)}</b>.`:"— this plan is blocked."} ${res.partial?'<span style="color:var(--danger)">Blocked items are excluded; this does not finish every ticked project.</span> ':""}<span style="color:var(--ink3)">Clock times count from the <b>plan start</b> above — edit it or tap “Now” to re-anchor.</span></p>`;
   const _ps=(S.planStart!=null&&isFinite(S.planStart))?new Date(S.planStart):null;
   const now=(_ps&&!isNaN(_ps.getTime()))?_ps:new Date();
   const fmtClock=h=>{
@@ -647,38 +681,32 @@ function stepPlanHtml(res){
   res.phases.forEach((ph,i)=>{
     const pStart=phaseStart; phaseStart+=ph.eta||0;
     const lines=(ph.plan||[]).filter(p=>p.entries&&p.entries.length).map(p=>({
-      line:p.line,max:p.max,reserved:p.reserved,
+      line:p.line,max:p.max,
       segs:p.entries.slice().sort((a,b)=>itemTier(a.item)-itemTier(b.item)||b.frac-a.frac)
     }));
     h+=`<div class="step-phase">`;
+    const blocked=Object.entries(ph.blockedMined||{}),phaseTime=ph.partial?"partial plan":ph.feasible?"phase":"blocked";
     h+=res.sequenced
-      ? `<div class="step-h"><span class="step-n">${i+1}</span> <b>${escapeAttr(ph.name)}</b> ${ph.prio!=null?'<span class="pill craft" style="font-size:9px">#'+ph.prio+'</span>':""} <span class="proj-mini">· ~${fmtDuration(ph.eta)} · done by ${fmtDuration(ph.doneAt)} </span><span class="step-clock">(~${fmtClock(pStart+(ph.eta||0))})</span></div>`
+      ? `<div class="step-h"><span class="step-n">${i+1}</span> <b>${htmlText(ph.name)}</b> ${ph.prio!=null?'<span class="pill craft" style="font-size:9px">#'+ph.prio+'</span>':""} <span class="proj-mini">· ${phaseTime}${ph.eta>0?" ~"+fmtDuration(ph.eta):""}${ph.feasible?" · done by "+fmtDuration(ph.doneAt):ph.partial?" · plannable work by "+fmtDuration(ph.doneAt):""} </span>${ph.eta>0?'<span class="step-clock">(~'+fmtClock(pStart+(ph.eta||0))+')</span>':""}</div>`
       : res.waved
-      ? `<div class="step-h"><span class="step-n">${i+1}</span> <b>Wave ${i+1} — build together</b> ${ph.members&&ph.members.length?'<span class="proj-mini">'+escapeAttr(ph.members.join(" + "))+'</span>':""} <span class="proj-mini">· ~${fmtDuration(ph.eta)} · done by ${fmtDuration(ph.doneAt)} </span><span class="step-clock">(~${fmtClock(pStart+(ph.eta||0))})</span></div>`
-      : `<div class="step-h"><b>Set all lines like this and run</b> <span class="proj-mini">· ~${fmtDuration(ph.eta)} · finish by </span><span class="step-clock">~${fmtClock(pStart+(ph.eta||0))}</span></div>`;
-    if(!ph.feasible)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">Can't fully produce this one with the current lines${ph.unsat&&ph.unsat.length?" — "+ph.unsat.join(", ")+" need Gel":""}.</div>`;
+      ? `<div class="step-h"><span class="step-n">${i+1}</span> <b>Wave ${i+1} — build together</b> ${ph.members&&ph.members.length?'<span class="proj-mini">'+htmlText(ph.members.join(" + "))+'</span>':""} <span class="proj-mini">· ${phaseTime}${ph.eta>0?" ~"+fmtDuration(ph.eta):""}${ph.feasible?" · done by "+fmtDuration(ph.doneAt):ph.partial?" · plannable work by "+fmtDuration(ph.doneAt):""} </span>${ph.eta>0?'<span class="step-clock">(~'+fmtClock(pStart+(ph.eta||0))+')</span>':""}</div>`
+      : `<div class="step-h"><b>${ph.partial?"Run this partial line plan":ph.feasible?"Set all lines like this and run":"This phase is blocked"}</b> <span class="proj-mini">· ${ph.partial?"currently plannable work ~"+fmtDuration(ph.eta)+" · plannable work by ":ph.feasible?"finish time ~"+fmtDuration(ph.eta)+" · finish by ":"no finish time"}</span>${ph.eta>0?'<span class="step-clock">~'+fmtClock(pStart+(ph.eta||0))+'</span>':""}</div>`;
+    if(!ph.feasible){const why=blocked.length?" — "+blocked.map(([item,resources])=>item+" needs "+resources.join(" + ")).join("; "):"";
+      h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">Can't fully produce this phase with the current lines and incomes${why}. ${ph.partial?"The line work below is only the currently plannable portion.":""}</div>`;}
     if(ph.atRisk&&ph.atRisk.length)h+=`<div class="notice warn" style="font-size:11px;margin:4px 0 6px">No line here is crafting ${ph.atRisk.join(", ")} — this plan is spending down your current stock of ${ph.atRisk.length>1?"them":"it"} instead. Once that stock is gone, this schedule stops working.</div>`;
-    // Gel note, per phase. The plan-wide note (results.js) is derived from phases[0] alone, so in a
-    // multi-phase plan it goes silent whenever a LATER phase is the one forging Gel, and overstates
-    // things when phase 1 forges some — lines are re-assigned every phase, so one phase's line count
-    // and burn rate describe that phase only. results.js suppresses the top-level note in these modes
-    // and each card carries its own, next to the lines the note is actually talking about.
-    if((res.sequenced||res.waved)&&typeof gelReservedFromPlan==="function"&&typeof gelReservedNote==="function"){
-      const phGel=gelReservedFromPlan(ph.plan);
-      if(phGel)h+=gelReservedNote(phGel);
-    }
-    // Set & forget only: the whole point of the mode is that items land in demand ratio, so show WHEN
-    // each one actually lands. Finish = what's still needed / the rate the plan makes it at, from the
-    // same numbers the phase's eta comes from (eta is just the largest of these). Items with rate 0
-    // are already called out by the infeasible warning above, so they're skipped rather than shown as
-    // "never". Only worth printing when there's more than one item to compare — with a single item the
-    // finish IS the phase time, already in the header.
+    // Set & forget only: every line runs the whole phase, so the per-line "until" below is the same
+    // clock time for all of them and hides the thing the user actually needs to know — that the items
+    // land at DIFFERENT times, and the last one is what the phase time is. Print when each one lands.
+    // Finish = what's still needed / the rate the plan makes it at, from the same numbers the phase's
+    // eta comes from (eta is just the largest of these). Items with rate 0 are already called out by
+    // the infeasible warning above, so they're skipped rather than shown as "never". Only worth
+    // printing with more than one item to compare — with a single item the finish IS the phase time.
     if(isStatic){
       const fin=ALLITEMS.filter(it=>((ph.net&&ph.net[it])||0)>1e-9&&((ph.rate&&ph.rate[it])||0)>1e-9)
         .map(it=>({it,h:ph.net[it]/ph.rate[it]})).sort((a,b)=>a.h-b.h);
       if(fin.length>1)h+=`<div class="proj-mini" style="margin:2px 0 6px">Finishes: ${fin.map(f=>{
         const at=fmtClock(pStart+f.h);
-        return `<b>${f.it}</b> ${at?"~"+at:"in ~"+fmtDuration(f.h)}`;
+        return `<b>${htmlText(f.it)}</b> ${at?"~"+at:"in ~"+fmtDuration(f.h)}`;
       }).join(" · ")}</div>`;
     }
     if(!lines.length){h+=`<div class="proj-mini" style="padding:2px 0">No line activity.</div></div>`;return;}
@@ -702,14 +730,14 @@ function stepPlanHtml(res){
         const at=fmtClock(pStart+elapsed);
         const tag=at?` <span class="proj-mini">· until </span><span class="step-clock">~${at}</span>`:"";
         const stock=at?` <span class="proj-mini">· ~<b>${disp(onHandAt(s.item,elapsed))}</b> on hand</span>`:"";
-        if(L.reserved)return `reserve for <b>Gel</b> @${s.lvl}× (whole phase)${tag}${stock}`;
         const verb=RAWS.includes(s.item)?"produce":"craft";
-        return `${verb} <b>${s.item}</b> @${s.lvl}×${s.frac>=0.999?" (whole phase)":` for ~${fmtDuration(s.frac*ph.eta)}`}${tag}${stock}`;
+        const cfg=MINED_CRAFTS[s.item],mined=cfg?` <span class="proj-mini">· uses ${cfg.resource} income</span>`:"";
+        return `${verb} <b>${s.item}</b> @${compressionLabel(s.lvl)}${s.frac>=0.999?" (whole phase)":` for ~${fmtDuration(s.frac*ph.eta)}`}${mined}${tag}${stock}`;
       });
       const segHtml=parts.map((p,idx)=>`<div class="step-seg">${idx===0?'<span class="step-then">→</span>':'<span class="step-then">then</span>'} ${p}</div>`).join('');
-      h+=`<li><span class="mono" style="color:var(--amber)">Line #${L.line}</span> <span class="proj-mini">(${L.max}× cap)</span>${segHtml}</li>`;
+      h+=`<li><span class="mono" style="color:var(--amber)">Line #${L.line}</span> <span class="proj-mini">(${compressionLabel(L.max)} cap)</span>${segHtml}</li>`;
     });
-    h+=`</ol></div>`;
+    h+=`</ol>${minedUsageNote(ph.minedUsage||[])}</div>`;
   });
   return h;
 }
@@ -733,37 +761,35 @@ document.getElementById("results").addEventListener("input",e=>{
   // commit (change). Editing `from` must never touch `to` mid-keystroke (issue #87 item 4) —
   // reconciliation happens on read via projSpan()/projectDemand(). Skip the write while transiently
   // empty so backspacing doesn't coerce to 1; the commit re-render restores it.
-  if((v=t.getAttribute("data-spfrom"))!=null){const p=stepsProj(v);if(p&&t.value.trim()!==""){p.from=Math.max(1,Math.floor(num(t.value)||1));save();}return;}
-  if((v=t.getAttribute("data-spto"))!=null){const p=stepsProj(v);if(p&&t.value.trim()!==""){p.to=Math.max(1,Math.floor(num(t.value)||1));save();}return;}
+  if((v=t.getAttribute("data-spfrom"))!=null){const p=stepsProj(v);if(p&&t.value.trim()!==""){mutateState(()=>{p.from=Math.max(1,Math.floor(num(t.value)||1));});save();}return;}
+  if((v=t.getAttribute("data-spto"))!=null){const p=stepsProj(v);if(p&&t.value.trim()!==""){mutateState(()=>{p.to=Math.max(1,Math.floor(num(t.value)||1));});save();}return;}
 });
 document.getElementById("results").addEventListener("change",e=>{
   const t=e.target;if(!t||!t.getAttribute)return;let v;
   // Plan-start anchor: display-only, so repaint from cache (no solve).
-  if(t.id==="spStart"){const val=t.value;if(!val)S.planStart=null;else{const ms=new Date(val).getTime();if(!isNaN(ms))S.planStart=ms;}save();repaintProject();return;}
+  if(t.id==="spStart"){const val=t.value,ms=val?new Date(val).getTime():null;if(!val||!isNaN(ms))mutateState(st=>{st.planStart=ms;});save();repaintProject();return;}
   // Inline project controls — same fields as Shopping list / Track progress, kept in sync. These change
   // demand, so re-solve; doSolve() rebuilds #results (and thus the plan) right away.
-  if((v=t.getAttribute("data-spon"))!=null){const p=stepsProj(v);if(p){p.on=t.checked;save();doSolve();}return;}
+  if((v=t.getAttribute("data-spon"))!=null){const p=stepsProj(v);if(p){mutateState(()=>{p.on=t.checked;});save();doSolve();}return;}
   if(t.getAttribute("data-spfrom")!=null||t.getAttribute("data-spto")!=null){doSolve();return;}   // commit level edit
   // Manual-mode dropdowns also live inside #results (re-rendered each change)
   if(t.id==="manualPreset"){if(t.value)loadManualPreset(t.value);return;}
   const ri=t.getAttribute("data-mres");
-  if(ri!=null){const i=+ri;if(S.manual[i]){S.manual[i].job=t.value;if(S.manual[i].lvl>S.lines[i].max)S.manual[i].lvl=S.lines[i].max;}save();renderResults();return;}
+  if(ri!=null){const i=+ri;if(S.manual[i])mutateState(st=>{st.manual[i].job=t.value;if(st.manual[i].lvl>st.lines[i].max)st.manual[i].lvl=st.lines[i].max;});save();renderResults();return;}
   const lv=t.getAttribute("data-mlvl");
-  if(lv!=null){const i=+lv;if(S.manual[i])S.manual[i].lvl=+t.value;save();renderResults();return;}
+  if(lv!=null){const i=+lv;if(S.manual[i])mutateState(st=>{st.manual[i].lvl=+t.value;});save();renderResults();return;}
   const sl=t.getAttribute("data-msell");
-  if(sl!=null){const i=+sl;if(S.manual[i])S.manual[i].sell=t.checked;save();renderResults();return;}
+  if(sl!=null){const i=+sl;if(S.manual[i])mutateState(st=>{st.manual[i].sell=t.checked;});save();renderResults();return;}
 });
 document.getElementById("results").addEventListener("click",e=>{
   const cl=sel=>e.target.closest&&e.target.closest(sel);
-  if(cl("#btnProgress")){openProgress();return;}
-  // Plan-start "Now" — re-anchor the clock to the current moment (display only).
-  if(cl("#spNow")){S.planStart=Date.now();save();repaintProject();return;}
-  // Line-plan switch: "Fastest" (lines may split their time) vs "Set & forget" (one job per line for
-  // the whole phase). This changes the schedule itself, so it re-solves; normalize() keeps it across
-  // reloads. Re-clicking the active option is a no-op rather than a pointless re-solve.
+  if(cl("#btnProgress")){openProgress(cl("#btnProgress"));return;}
+  // Line-plan switch (Fastest / Set & forget). Changes how every phase is scheduled, so re-solve.
   const lm=cl("[data-linemode]");
   if(lm){const v=lm.getAttribute("data-linemode")==="static"?"static":"split";
-    if(v!==(S.projLineMode==="static"?"static":"split")){S.projLineMode=v;save();doSolve();}return;}
+    if(v!==(S.projLineMode==="static"?"static":"split")){mutateState(st=>{st.projLineMode=v;});save();doSolve();}return;}
+  // Plan-start "Now" — re-anchor the clock to the current moment (display only).
+  if(cl("#spNow")){mutateState(st=>{st.planStart=Date.now();});save();repaintProject();return;}
   // Persist a disclosure's open state across the next re-render. The native <details> toggle still
   // fires; at click time .open is the pre-toggle state, so the new state is its inverse.
   const sm=cl("summary[data-paneltoggle]");
@@ -773,13 +799,14 @@ document.getElementById("results").addEventListener("click",e=>{
   // projSpan/projDone helpers the tracker and solver read, so every view stays in sync.
   const inc=cl("[data-spinc]"),dec=cl("[data-spdec]");
   if(inc||dec){const p=stepsProj((inc||dec).getAttribute(inc?"data-spinc":"data-spdec"));if(!p)return;
-    const {span}=projSpan(p);p.done=Math.max(0,Math.min(span,projDone(p)+(inc?1:-1)));save();doSolve();return;}
+    mutateState(()=>{const {span}=projSpan(p);p.done=Math.max(0,Math.min(span,projDone(p)+(inc?1:-1)));});save();doSolve();return;}
   const cbtn=cl("[data-spcomplete]");
   if(cbtn){const p=stepsProj(cbtn.getAttribute("data-spcomplete"));if(!p)return;
-    const {span}=projSpan(p);p.done=projDone(p)>=span?0:span;save();doSolve();return;}   // toggle done/reopen
+    mutateState(()=>{const {span}=projSpan(p);p.done=projDone(p)>=span?0:span;});save();doSolve();return;}   // toggle done/reopen
   if(cl("#btnCopyManual")){copyPlanToManual(_lastItemsCreditsRes);return;}
   if(cl("#manualUpdate")){if(S.manualActiveId)updateManualPreset(S.manualActiveId);return;}
   if(cl("#manualSaveNew")){const name=(prompt("Name this setup:","")||"").trim();if(name)saveManualPreset(name);return;}
   if(cl("#manualDelPreset")){const sel=document.getElementById("manualPreset");const id=(sel&&sel.value)||S.manualActiveId;if(id&&confirm("Delete this saved setup?"))deleteManualPreset(id);return;}
 });
 
+window.addEventListener("pagehide",()=>solveService.cancel("Page teardown"));
